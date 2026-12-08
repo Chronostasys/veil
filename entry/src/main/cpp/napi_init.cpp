@@ -5,13 +5,14 @@
 // three exported entry points. Every function returns a JSON string; the ArkTS
 // side parses it and decides what to show.
 //
-// Go contract (core/cmd, c-shared):
+// Go contract (core/bridge, c-archive / c-shared):
 //   char* VeilStart(char* configPath, char* socketPath);
 //   char* VeilCall(char* method, char* params);
 //   char* VeilShutdown();
-// The returned pointer is owned by Go and only valid until the next call into
-// the engine — we copy it into a std::string immediately and never free it.
+// Each function returns a malloc'd C string (via C.CString); TakeReply copies
+// it into a std::string and frees it immediately so no C heap memory leaks.
 
+#include <cstdlib>
 #include <dlfcn.h>
 #include <string>
 
@@ -136,13 +137,15 @@ std::string ReadString(napi_env env, napi_value value)
     return out;
 }
 
-// Copies the engine's reply before anything else can call into Go again.
+// Copies the engine's malloc'd reply into std::string and frees the C buffer.
 std::string TakeReply(char* raw)
 {
     if (raw == nullptr) {
         return FailureJson("引擎没有返回内容");
     }
-    return std::string(raw);
+    std::string out(raw);
+    std::free(raw);
+    return out;
 }
 
 napi_value Start(napi_env env, napi_callback_info info)

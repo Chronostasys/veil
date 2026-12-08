@@ -3,25 +3,22 @@ import { Want } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { LocalRpc, RpcError } from '../core/LocalRpc';
+import { LocalRpc } from '../core/LocalRpc';
 import { formatBytes, formatRate } from '../core/Format';
-import { EmptyParams, GroupStatus, ModeParams, Phase, SelectParams, Status } from '../model/Types';
+import { activeNodeName, EmptyParams, GroupStatus, ModeParams, normalizeStatus, Phase, SelectParams, Status } from '../model/Types';
 
 const TAG = 'VeilCard';
 const SOCK_TIMEOUT_MS: number = 1200;
 const CALL_TIMEOUT_MS: number = 2500;
-/** How long to wait for the VPN extension to publish its control socket. */
 const HOST_WAIT_TRIES: number = 10;
 const HOST_WAIT_STEP_MS: number = 300;
-/** Don't re-ask the system to start the VPN extension more often than this. */
 const START_DEBOUNCE_MS: number = 10000;
 
-// Single-flight: repeated card taps must not spawn parallel start attempts, or
-// the system keeps recreating the extension (and its core) under us.
-let pendingCore: Promise<LocalRpc | null> | null = null;
+// Only single-flight the extension start wake-up, NOT the LocalRpc socket
+// itself, so concurrent form events never close each other's socket.
+let wakingHost: Promise<void> | null = null;
 let lastStartMs: number = 0;
 
-/** Card render data; field names must match VeilCard's @LocalStorageProp keys. */
 class CardData {
   phase: string = Phase.STOPPED;
   connected: boolean = false;
@@ -42,22 +39,9 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-/**
- * 桌面卡片的进程侧。
- *
- * 卡片不常驻：系统按 updateDuration 唤醒本扩展（最短 30 分钟），用户点卡片
- * 按钮时也会唤醒一次。每次唤醒临时连一下 core 的 unix socket 取状态/执行
- * 动作，随后立即断开 —— 没有任何后台轮询，因此卡片本身的功耗为零。
- *
- * 「连接」按钮不必先打开 App：socket 不存在时先调
- * vpnExtension.startVpnExtensionAbility() 把 VPN 扩展（core 宿主）拉起来，
- * 等 socket 出现后再下发 start。首次系统会弹一次 VPN 授权，之后一点即连。
- */
 export default class VeilCardAbility extends FormExtensionAbility {
   onAddForm(want: Want): formBindingData.FormBindingData {
     const formId: string = this.formIdOf(want);
-    // Render the last snapshot synchronously: a card that only shows the node
-    // after a tap looks broken. refresh() still runs and corrects it.
     const data: CardData = this.cachedData();
     if (formId.length > 0) {
       this.rememberForm(formId);
@@ -66,7 +50,6 @@ export default class VeilCardAbility extends FormExtensionAbility {
     return formBindingData.createFormBindingData(data);
   }
 
-  /** Last pushed/observed snapshot, read synchronously from preferences. */
   private cachedData(): CardData {
     try {
       const store = preferences.getPreferencesSync(this.context, { name: 'veil_cards' });
@@ -93,7 +76,6 @@ export default class VeilCardAbility extends FormExtensionAbility {
     }
   }
 
-  /** Persists the snapshot so the next onAddForm can render it instantly. */
   private saveData(data: CardData): void {
     try {
       const store = preferences.getPreferencesSync(this.context, { name: 'veil_cards' });
@@ -104,10 +86,6 @@ export default class VeilCardAbility extends FormExtensionAbility {
     }
   }
 
-  /**
-   * Records this card's id so the UI process can push updates after a mode or
-   * node change; form ids are not exposed by formProvider.getFormsInfo.
-   */
   private async rememberForm(formId: string): Promise<void> {
     try {
       const store = await preferences.getPreferences(this.context, 'veil_cards');
@@ -132,10 +110,6 @@ export default class VeilCardAbility extends FormExtensionAbility {
     this.handleEvent(formId, this.eventOf(message));
   }
 
-  /**
-   * The form framework delivers the whole params object as JSON (e.g.
-   * {"event":"start"}); very old versions pass the raw string. Accept both.
-   */
   private eventOf(message: string): string {
     try {
       const obj: Record<string, Object> = JSON.parse(message) as Record<string, Object>;
@@ -148,7 +122,6 @@ export default class VeilCardAbility extends FormExtensionAbility {
         return String(msg);
       }
     } catch (err) {
-      // not JSON: fall through to the raw string
     }
     return message;
   }
@@ -187,19 +160,23 @@ export default class VeilCardAbility extends FormExtensionAbility {
     return this.context.filesDir + '/veil.sock';
   }
 
-  /** Sandbox path the VPN extension uses; tried when the form context points elsewhere. */
   private fallbackSocketPath(): string {
     return '/data/storage/el2/base/haps/entry/files/veil.sock';
   }
 
-  /** Connects to the core socket, trying the form context path then the sandbox path. */
+  private bundleName(): string {
+    return this.context.extensionAbilityInfo !== undefined &&
+      this.context.extensionAbilityInfo.bundleName.length > 0
+      ? this.context.extensionAbilityInfo.bundleName
+      : 'org.bobli.veil';
+  }
+
   private async connectAny(timeoutMs: number): Promise<LocalRpc | null> {
     const paths: string[] = [this.socketPath(), this.fallbackSocketPath()];
     for (let i = 0; i < paths.length; i++) {
       const rpc: LocalRpc = new LocalRpc();
       try {
         await rpc.connect(paths[i], timeoutMs);
-        hilog.info(0x00FF, TAG, 'socket connected via %{public}s', paths[i]);
         return rpc;
       } catch (err) {
         rpc.close();
@@ -209,54 +186,51 @@ export default class VeilCardAbility extends FormExtensionAbility {
   }
 
   private async withCore<T>(fn: (rpc: LocalRpc) => Promise<T>): Promise<T | null> {
-    const rpc: LocalRpc = new LocalRpc();
+    const rpc: LocalRpc | null = await this.connectAny(SOCK_TIMEOUT_MS);
+    if (rpc === null) {
+      return null;
+    }
     try {
-      await rpc.connect(this.socketPath(), SOCK_TIMEOUT_MS);
       return await fn(rpc);
     } catch (err) {
-      hilog.debug(0x00FF, TAG, 'core unreachable: %{public}s', String(err));
+      hilog.debug(0x00FF, TAG, 'core call failed: %{public}s', String(err));
       return null;
     } finally {
       rpc.close();
     }
   }
 
-  /**
-   * Returns an open RPC connection, starting the VPN extension first when the
-   * core is not running yet. Null when the host cannot be brought up.
-   */
-  private async ensureCore(): Promise<LocalRpc | null> {
-    if (pendingCore !== null) {
-      return pendingCore;
+  private async wakeHostIfNeeded(): Promise<void> {
+    if (wakingHost !== null) {
+      return wakingHost;
     }
-    pendingCore = this.ensureCoreInner();
+    wakingHost = (async (): Promise<void> => {
+      const now: number = Date.now();
+      if (now - lastStartMs > START_DEBOUNCE_MS) {
+        lastStartMs = now;
+        hilog.info(0x00FF, TAG, 'core down, starting VPN extension from card');
+        try {
+          const want: Want = { bundleName: this.bundleName(), abilityName: 'VeilVpnAbility' };
+          await vpnExtension.startVpnExtensionAbility(want);
+        } catch (err) {
+          hilog.warn(0x00FF, TAG, 'startVpnExtensionAbility: %{public}s', String(err));
+        }
+      }
+    })();
     try {
-      return await pendingCore;
+      await wakingHost;
     } finally {
-      pendingCore = null;
+      wakingHost = null;
     }
   }
 
-  private async ensureCoreInner(): Promise<LocalRpc | null> {
+  /** Opens a dedicated LocalRpc connection, starting the VPN extension if needed. */
+  private async ensureCore(): Promise<LocalRpc | null> {
     const first: LocalRpc | null = await this.connectAny(600);
     if (first !== null) {
       return first;
     }
-
-    const now: number = Date.now();
-    if (now - lastStartMs > START_DEBOUNCE_MS) {
-      lastStartMs = now;
-      hilog.info(0x00FF, TAG, 'core down, starting VPN extension from card');
-      try {
-        const want: Want = { bundleName: 'org.bobli.veil', abilityName: 'VeilVpnAbility' };
-        await vpnExtension.startVpnExtensionAbility(want);
-      } catch (err) {
-        hilog.warn(0x00FF, TAG, 'startVpnExtensionAbility: %{public}s', String(err));
-      }
-    } else {
-      hilog.info(0x00FF, TAG, 'start already attempted recently, waiting for the host');
-    }
-
+    await this.wakeHostIfNeeded();
     for (let i = 0; i < HOST_WAIT_TRIES; i++) {
       await sleep(HOST_WAIT_STEP_MS);
       const rpc: LocalRpc | null = await this.connectAny(600);
@@ -280,11 +254,12 @@ export default class VeilCardAbility extends FormExtensionAbility {
   private async collect(): Promise<CardData> {
     const data: CardData = new CardData();
     const empty: EmptyParams = {};
-    const st: Status | null = await this.withCore<Status>(
+    const raw: Status | null = await this.withCore<Status>(
       (rpc: LocalRpc) => rpc.request('status', empty, CALL_TIMEOUT_MS) as Promise<Status>);
-    if (st === null) {
+    if (raw === null) {
       return data;
     }
+    const st: Status = normalizeStatus(raw);
     const active: boolean = Phase.isActive(st.phase);
     data.phase = st.phase;
     data.connected = active;
@@ -295,17 +270,13 @@ export default class VeilCardAbility extends FormExtensionAbility {
     data.totalDown = formatBytes(st.traffic.down);
     data.totalUp = formatBytes(st.traffic.up);
     data.mode = st.mode.length > 0 ? st.mode : 'rule';
-    const groups = st.groups;
-    for (let i = 0; i < groups.length; i++) {
-      if (groups[i].now.length > 0) {
-        data.node = groups[i].now;
-      }
-      data.nodeCount += groups[i].members.length;
+    data.node = activeNodeName(st);
+    for (let i = 0; i < st.groups.length; i++) {
+      data.nodeCount += st.groups[i].members.length;
     }
     return data;
   }
 
-  /** Rotate to the next member of the group the active node belongs to. */
   private async rotateNode(): Promise<boolean> {
     const empty: EmptyParams = {};
     const rpc: LocalRpc | null = await this.ensureCore();
@@ -315,36 +286,37 @@ export default class VeilCardAbility extends FormExtensionAbility {
     try {
       await this.rotateOn(rpc, empty);
       return true;
+    } catch (err) {
+      hilog.warn(0x00FF, TAG, 'rotateNode failed: %{public}s', String(err));
+      return false;
     } finally {
       rpc.close();
     }
   }
 
   private async rotateOn(rpc: LocalRpc, empty: EmptyParams): Promise<void> {
-    {
-      const groups = await rpc.request('groups', empty, CALL_TIMEOUT_MS) as GroupStatus[];
-      for (let i = 0; i < groups.length; i++) {
-        const g = groups[i];
-        if (g.members.length === 0) {
-          continue;
-        }
-        let idx: number = 0;
-        for (let j = 0; j < g.members.length; j++) {
-          if (g.members[j].tag === g.now) {
-            idx = j;
-            break;
-          }
-        }
-        const next = g.members[(idx + 1) % g.members.length];
-        const p: SelectParams = { group: g.tag, tag: next.tag };
-        await rpc.request('select', p, CALL_TIMEOUT_MS * 2);
-        hilog.info(0x00FF, TAG, 'rotated %{public}s -> %{public}s', g.tag, next.tag);
-        return;
+    const raw = await rpc.request('groups', empty, CALL_TIMEOUT_MS) as GroupStatus[];
+    const groups: GroupStatus[] = raw === undefined || raw === null ? [] : raw;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (g.members === undefined || g.members === null || g.members.length === 0) {
+        continue;
       }
+      let idx: number = 0;
+      for (let j = 0; j < g.members.length; j++) {
+        if (g.members[j].tag === g.now) {
+          idx = j;
+          break;
+        }
+      }
+      const next = g.members[(idx + 1) % g.members.length];
+      const p: SelectParams = { group: g.tag, tag: next.tag };
+      await rpc.request('select', p, CALL_TIMEOUT_MS * 2);
+      hilog.info(0x00FF, TAG, 'rotated %{public}s -> %{public}s', g.tag, next.tag);
+      return;
     }
   }
 
-  /** Switch the routing mode (rule / global / direct). */
   private async switchMode(mode: string): Promise<boolean> {
     const p: ModeParams = { mode: mode };
     const rpc: LocalRpc | null = await this.ensureCore();
@@ -375,10 +347,12 @@ export default class VeilCardAbility extends FormExtensionAbility {
     } else if (message === 'nextNode') {
       if (!await this.rotateNode()) {
         await this.showOffline(formId, '核心未启动');
+        return;
       }
     } else if (message.startsWith('mode:')) {
       if (!await this.switchMode(message.substring(5))) {
         await this.showOffline(formId, '核心未启动');
+        return;
       }
     } else {
       const rpc: LocalRpc | null = await this.ensureCore();
@@ -391,29 +365,18 @@ export default class VeilCardAbility extends FormExtensionAbility {
           rpc.close();
         }
       } else {
-        // Could not bring the host up from the card (e.g. VPN authorisation is
-        // not granted yet). The card's 打开 button opens the app, where the
-        // system prompt can be granted once; afterwards the card connects
-        // directly.
-        hilog.warn(0x00FF, TAG, 'host unavailable from card; grant VPN once in the app');
+        await this.showOffline(formId, '请先打开 App 授权');
+        return;
       }
     }
 
-    // Phase changes asynchronously; refresh now and once the tunnel settles.
     await this.refresh(formId);
-    setTimeout(() => {
-      this.refresh(formId);
-    }, 3000);
-    setTimeout(() => {
-      this.refresh(formId);
-    }, 8000);
   }
 
-  /** Renders an explicit failure on the card (never a silent no-op). */
   private async showOffline(formId: string, label: string): Promise<void> {
     const data: CardData = this.cachedData();
     data.stateLabel = label;
-    data.accent = '#F87171';
+    data.accent = '#EF4444';
     try {
       await formProvider.updateForm(formId, formBindingData.createFormBindingData(data));
     } catch (err) {
@@ -442,16 +405,16 @@ export default class VeilCardAbility extends FormExtensionAbility {
 
   private accentOf(phase: string): string {
     if (phase === Phase.RUNNING) {
-      return '#5EEAD4';
+      return '#14B8A6';
     }
     if (phase === Phase.DEGRADED) {
-      return '#FBBF24';
+      return '#F59E0B';
     }
     if (phase === Phase.STARTING || phase === Phase.STOPPING) {
-      return '#818CF8';
+      return '#6366F1';
     }
     if (phase === Phase.FAILED) {
-      return '#F87171';
+      return '#EF4444';
     }
     return '#64748B';
   }

@@ -5,6 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LocalRpc, RpcError } from './LocalRpc';
 import {
   normalizeConfig,
+  normalizeStatus,
   Conn,
   ConnParams,
   DelayParams,
@@ -43,14 +44,6 @@ const HOST_ABILITY = 'VeilVpnAbility';
 const RECONNECT_TRIES = 20;
 const RECONNECT_DELAY_MS = 250;
 
-/**
- * CoreClient — the UI process' only door to the engine.
- *
- * The UI never loads libveil.so. The Go core lives in the VPN extension
- * process, listens on <filesDir>/veil.sock, and this class is a thin typed
- * wrapper around that socket. Every method throws RpcError with the core's own
- * error text, so callers can show the truth instead of a generic failure.
- */
 export class CoreClient {
   private static instance: CoreClient | null = null;
 
@@ -60,7 +53,6 @@ export class CoreClient {
   private state: CoreState = CoreState.Idle;
   private lastError: string = '';
   private bootInFlight: Promise<boolean> | null = null;
-  private recovering: boolean = false;
   private stateSubs: ((s: CoreState) => void)[] = [];
   private ctx: common.UIAbilityContext | null = null;
 
@@ -81,7 +73,6 @@ export class CoreClient {
     });
   }
 
-  /** The UI ability context; needed for cross-process Preferences access. */
   abilityContext(): common.UIAbilityContext | null {
     return this.ctx;
   }
@@ -110,13 +101,8 @@ export class CoreClient {
   }
 
   /**
-   * Makes sure the host (VPN extension) is up and we are connected to it.
-   * Returns true when the socket is usable. Never lies: on failure the state
-   * stays Unavailable and lastError carries the reason.
-   *
-   * Concurrent callers (EntryAbility.onForeground racing the first page paint)
-   * share one in-flight attempt — two socket handshakes would close each
-   * other's LocalSocket.
+   * Ensures the VPN extension host is alive and connected over the Unix socket.
+   * Concurrent callers share the same in-flight attempt.
    */
   async bootstrap(): Promise<boolean> {
     if (this.state === CoreState.Ready && this.rpc.isOpen()) {
@@ -126,43 +112,36 @@ export class CoreClient {
       return this.bootInFlight;
     }
     this.bootInFlight = this.bootstrapInner();
-    const ok: boolean = await this.bootInFlight;
-    this.bootInFlight = null;
-    return ok;
+    try {
+      return await this.bootInFlight;
+    } finally {
+      this.bootInFlight = null;
+    }
   }
 
   private async bootstrapInner(): Promise<boolean> {
     this.setState(CoreState.Connecting);
     this.lastError = '';
 
+    // First try connecting directly in case the VPN extension is already alive
+    // (avoids unnecessary startVpnExtensionAbility calls).
+    const path: string = this.socketPath();
+    if (await this.tryConnectOnce(path)) {
+      return true;
+    }
+
     const want: Want = { bundleName: this.bundleName, abilityName: HOST_ABILITY };
     try {
       await vpnExtension.startVpnExtensionAbility(want);
     } catch (err) {
       const be: BusinessError = err as BusinessError;
-      // 16000002 = wrong ability type, 16000001 = missing; anything here means
-      // the host cannot be started, but it may still be alive from a previous
-      // session, so we try the socket anyway.
       hilog.warn(0x0000, TAG, 'startVpnExtensionAbility failed: %{public}s', be.message);
       this.lastError = '启动 VPN 扩展失败: ' + be.message;
     }
 
-    const path: string = this.socketPath();
     for (let attempt = 0; attempt < RECONNECT_TRIES; attempt++) {
-      try {
-        await this.rpc.connect(path, 1500);
-        // Probe with the raw transport: calling status() would recurse into
-        // call() → bootstrap() while bootstrap is still in flight.
-        const st: Status = await this.rpc.request('status', emptyParams()) as Status;
-        this.setState(CoreState.Ready);
-        this.lastError = '';
-        hilog.info(0x0000, TAG, 'core ready, phase=%{public}s', st.phase);
+      if (await this.tryConnectOnce(path)) {
         return true;
-      } catch (err) {
-        if (attempt === RECONNECT_TRIES - 1) {
-          const re: RpcError = err as RpcError;
-          this.lastError = re.message;
-        }
       }
       await sleep(RECONNECT_DELAY_MS);
     }
@@ -170,24 +149,26 @@ export class CoreClient {
     return false;
   }
 
-  /** Reconnect without restarting the extension (used by the "重试" button). */
+  private async tryConnectOnce(path: string): Promise<boolean> {
+    try {
+      await this.rpc.connect(path, 1500);
+      const st: Status = normalizeStatus(await this.rpc.request('status', emptyParams()) as Status);
+      this.setState(CoreState.Ready);
+      this.lastError = '';
+      hilog.info(0x0000, TAG, 'core ready, phase=%{public}s', st.phase);
+      return true;
+    } catch (err) {
+      const re: RpcError = err as RpcError;
+      this.lastError = re.message;
+      return false;
+    }
+  }
+
+  /** Re-bootstraps the extension and reconnects (used by the "重试" buttons). */
   async reconnect(): Promise<boolean> {
     this.rpc.close();
-    this.setState(CoreState.Connecting);
-    const path: string = this.socketPath();
-    for (let attempt = 0; attempt < RECONNECT_TRIES; attempt++) {
-      try {
-        await this.rpc.connect(path, 1500);
-        this.setState(CoreState.Ready);
-        this.lastError = '';
-        return true;
-      } catch (err) {
-        this.lastError = (err as RpcError).message;
-      }
-      await sleep(RECONNECT_DELAY_MS);
-    }
     this.setState(CoreState.Unavailable);
-    return false;
+    return this.bootstrap();
   }
 
   shutdown(): void {
@@ -206,54 +187,64 @@ export class CoreClient {
   }
 
   // -- typed façade ---------------------------------------------------------
-  // Casts only happen here: the socket hands back Object, we hand back a type.
 
   /**
-   * One RPC, with self-healing.
-   *
-   * The core lives in the VPN extension process, and HarmonyOS reaps an idle
-   * extension (log: "VeilVpnAbility inactive timeout").
-
-   * Without this retry the UI would sit on "本地套接字已关闭" until the user
-   * tapped 重试 — so a failed call re-creates the host and retries exactly once.
+   * Executes one RPC with safe transport-only self-healing:
+   * - Never closes a live socket or retries on server business errors
+   *   (e.g. "node not found", "subscription already exists", timeouts).
+   * - Only re-bootstraps when the underlying Unix socket actually dropped or
+   *   is not connected yet, coordinating via bootInFlight.
    */
-  private async call(method: string, params: Object): Promise<Object> {
-    if (this.recovering) {
-      return this.rpc.request(method, params);
+  private async callT(method: string, params: Object, timeoutMs: number): Promise<Object> {
+    if (!this.rpc.isOpen()) {
+      const ok: boolean = await this.bootstrap();
+      if (!ok) {
+        throw new RpcError(this.lastError.length > 0 ? this.lastError : '核心未连接', 0, true);
+      }
     }
     try {
-      return await this.rpc.request(method, params);
+      return await this.rpc.request(method, params, timeoutMs);
     } catch (err) {
-      this.recovering = true;
+      const re: RpcError = err as RpcError;
+      if (!re.isTransport) {
+        throw err as Error;
+      }
       this.rpc.close();
       const ok: boolean = await this.bootstrap();
-      this.recovering = false;
       if (!ok) {
         throw err as Error;
       }
-      return await this.rpc.request(method, params);
+      return await this.rpc.request(method, params, timeoutMs);
     }
+  }
+
+  private async call(method: string, params: Object): Promise<Object> {
+    return this.callT(method, params, 8000);
   }
 
   async status(): Promise<Status> {
     const r: Object = await this.call('status', emptyParams());
-    return r as Status;
+    return normalizeStatus(r as Status);
   }
 
   async groups(): Promise<GroupStatus[]> {
     const r: Object = await this.call('groups', emptyParams());
-    return r as GroupStatus[];
+    const gs: GroupStatus[] = (r === undefined || r === null) ? [] : r as GroupStatus[];
+    for (let i = 0; i < gs.length; i++) {
+      if (gs[i].members === undefined || gs[i].members === null) {
+        gs[i].members = [];
+      }
+    }
+    return gs;
   }
 
   async nodes(): Promise<NodeStatus[]> {
     const r: Object = await this.call('nodes', emptyParams());
-    return r as NodeStatus[];
+    return (r === undefined || r === null) ? [] : r as NodeStatus[];
   }
 
   async config(): Promise<VeilConfig> {
     const r: Object = await this.call('config', emptyParams());
-    // A nil Go slice arrives as JSON null; normalise before any view can
-    // iterate it (that is what used to crash the 规则 tab).
     return normalizeConfig(r as VeilConfig);
   }
 
@@ -264,17 +255,12 @@ export class CoreClient {
 
   async conns(): Promise<Conn[]> {
     const r: Object = await this.call('conns', emptyParams());
-    return r as Conn[];
+    return (r === undefined || r === null) ? [] : r as Conn[];
   }
 
-  /**
-   * `start`/`stop` return an unspecified result (rpc.go documents params only),
-   * so we treat them as fire-and-verify: the caller re-polls `status`, which is
-   * the single source of truth for phase.
-   */
   async start(): Promise<void> {
     const p: StartParams = { tun_fd: -1 };
-    await this.callT('start', p, 20000);
+    await this.callT('start', p, 25000);
   }
 
   async stop(): Promise<void> {
@@ -284,18 +270,18 @@ export class CoreClient {
   async setMode(mode: string): Promise<Status> {
     const p: ModeParams = { mode: mode };
     const r: Object = await this.call('set_mode', p);
-    return r as Status;
+    return normalizeStatus(r as Status);
   }
 
-  async select(group: string, tag: string): Promise<GroupStatus> {
+  async select(group: string, tag: string): Promise<GroupStatus[]> {
     const p: SelectParams = { group: group, tag: tag };
     const r: Object = await this.call('select', p);
-    return r as GroupStatus;
+    return (r === undefined || r === null) ? [] : r as GroupStatus[];
   }
 
-  async delay(tag: string, timeoutMs: number = 3000): Promise<DelayResult> {
+  async delay(tag: string, timeoutMs: number = 4000): Promise<DelayResult> {
     const p: DelayParams = { tag: tag, timeout_ms: timeoutMs };
-    const r: Object = await this.call('delay', p);
+    const r: Object = await this.callT('delay', p, timeoutMs + 3000);
     return r as DelayResult;
   }
 
@@ -312,13 +298,14 @@ export class CoreClient {
 
   async subAdd(name: string, url: string): Promise<void> {
     const p: SubParams = { name: name, url: url };
-    await this.call('sub_add', p);
+    // Backend fetches the subscription (up to 25s + proxy fallback), so give it 60s.
+    await this.callT('sub_add', p, 60000);
   }
 
   async subUpdate(name: string): Promise<NodeStatus[]> {
     const p: SubUpdateParams = { name: name };
     const r: Object = await this.callT('sub_update', p, 60000);
-    return r as NodeStatus[];
+    return (r === undefined || r === null) ? [] : r as NodeStatus[];
   }
 
   async subDelete(name: string): Promise<void> {
@@ -332,13 +319,17 @@ export class CoreClient {
       p.level = level;
     }
     const r: Object = await this.call('logs', p);
-    return r as LogsResult;
+    const res: LogsResult = r as LogsResult;
+    if (res.lines === undefined || res.lines === null) {
+      res.lines = [];
+    }
+    return res;
   }
 
   async setConfig(cfg: VeilConfig): Promise<Status> {
     const p: SetConfigParams = { config: cfg };
     const r: Object = await this.callT('set_config', p, 15000);
-    return r as Status;
+    return normalizeStatus(r as Status);
   }
 
   async resetStats(): Promise<void> {
@@ -352,11 +343,6 @@ export class CoreClient {
 
   async closeAll(): Promise<void> {
     await this.call('close_all', emptyParams());
-  }
-
-  // `call` with a custom timeout, kept private to this class.
-  private async callT(method: string, params: Object, timeoutMs: number): Promise<Object> {
-    return this.rpc.request(method, params, timeoutMs);
   }
 }
 

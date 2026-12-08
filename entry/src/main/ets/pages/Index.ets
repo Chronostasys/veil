@@ -1,47 +1,49 @@
 import { mediaquery } from '@kit.ArkUI';
 import { CoreClient, CoreState } from '../core/CoreClient';
-import { Store } from '../core/Store';
+import { K_TAB, Store } from '../core/Store';
 import { Status } from '../model/Types';
-import { coreStateLabel } from '../views/Common';
 import { Glyph } from '../views/Glyph';
-import { themeOf, ThemeColors } from '../theme/Theme';
+import { themeOf } from '../theme/Theme';
 import { HomeView } from '../views/HomeView';
 import { NodesView } from '../views/NodesView';
 import { RulesView } from '../views/RulesView';
 import { SettingsView } from '../views/SettingsView';
 
-/** Glyph kinds per tab: drawn on a Canvas, not an icon font, not emoji. */
 const ICONS: string[] = ['link', 'nodes', 'rules', 'settings'];
-
 const TAB_LABELS: string[] = ['连接', '节点', '规则', '设置'];
 
 /**
- * Single @Entry page: a header that reports the *core link* (not the tunnel),
- * an availability banner, and the four tab screens.
- *
- * Deliberately the only place that owns the "is the core reachable" bit; every
- * tab takes it as a @Link so nothing renders stale "connected" chrome after the
- * socket dies.
+ * Single @Entry shell owning core connectivity state, dark-mode sync, and
+ * bottom tab navigation. Individual tabs render their own clean headers.
  */
 @Entry
 @Component
 struct Index {
   @State coreReady: boolean = false;
   @State coreState: CoreState = CoreState.Idle;
-  @State tabSelection: number = 0;
+  @StorageLink(K_TAB) @Watch('onTabLinkChange') tabSelection: number = 0;
   @State retrying: boolean = false;
   @StorageProp('veilDark') dark: boolean = true;
 
   private listener: mediaquery.MediaQueryListener | null = null;
   private controller: TabsController = new TabsController();
 
-
   private onCoreState: (s: CoreState) => void = (s: CoreState) => {
     this.coreState = s;
     this.coreReady = s === CoreState.Ready;
+    if (s === CoreState.Unavailable) {
+      Store.get().resetOffline();
+    }
   };
 
+  onTabLinkChange(): void {
+    if (this.tabSelection >= 0 && this.tabSelection < TAB_LABELS.length) {
+      this.controller.changeIndex(this.tabSelection);
+    }
+  }
+
   aboutToAppear(): void {
+    AppStorage.setOrCreate(K_TAB, 0);
     const mq: mediaquery.MediaQueryListener = mediaquery.matchMediaSync('(dark-mode: true)');
     this.listener = mq;
     AppStorage.setOrCreate('veilDark', mq.matches);
@@ -51,6 +53,7 @@ struct Index {
 
     CoreClient.get().onState(this.onCoreState);
     this.coreState = CoreClient.get().getState();
+    this.coreReady = this.coreState === CoreState.Ready;
     this.bootstrap();
   }
 
@@ -68,8 +71,6 @@ struct Index {
     this.coreReady = ok;
     this.coreState = CoreClient.get().getState();
     if (ok) {
-      // Warm the shared snapshot immediately so a freshly added card renders
-      // the selected node instead of "未选择节点" until the first tap.
       const st: Status | null = await Store.get().refresh();
       if (st !== null) {
         await Store.get().pushCards(st);
@@ -85,105 +86,95 @@ struct Index {
     const ok: boolean = await CoreClient.get().reconnect();
     this.coreReady = ok;
     this.coreState = CoreClient.get().getState();
+    if (ok) {
+      const st: Status | null = await Store.get().refresh();
+      if (st !== null) {
+        await Store.get().pushCards(st);
+      }
+    }
     this.retrying = false;
   }
 
   @Builder
   tabItem(index: number, label: string) {
-    Column({ space: 4 }) {
-      Glyph({
-        kind: ICONS[index],
-        tint: this.tabSelection === index ? themeOf(this.dark).teal : themeOf(this.dark).textFaint,
-        dim: 22,
-        weight: 1.5
-      })
+    Column({ space: 3 }) {
+      Column() {
+        Glyph({
+          kind: ICONS[index],
+          tint: this.tabSelection === index ? themeOf(this.dark).teal : themeOf(this.dark).textFaint,
+          dim: 21,
+          weight: 1.65,
+          active: this.tabSelection === index
+        })
+      }
+      .width(48)
+      .height(28)
+      .borderRadius(14)
+      .backgroundColor(this.tabSelection === index ?
+        (themeOf(this.dark).teal + '1C') : Color.Transparent)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
 
       Text(label)
-        .fontSize(10)
+        .fontSize(11)
+        .fontWeight(this.tabSelection === index ? FontWeight.Medium : FontWeight.Regular)
         .fontColor(this.tabSelection === index ?
-          $r('app.color.veil_text') : $r('app.color.veil_text_faint'))
+          $r('app.color.veil_teal') : $r('app.color.veil_text_faint'))
     }
     .width('100%')
-    .height(54)
+    .height(58)
     .justifyContent(FlexAlign.Center)
   }
 
   @Builder
-  header() {
-    Row() {
-      Column({ space: 2 }) {
-        Text('Veil')
-          .fontSize(20)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.veil_text'))
-          .letterSpacing(2)
-
-        Text('本地核心 · 独立 VPN 进程')
-          .fontSize(10)
-          .fontColor($r('app.color.veil_text_faint'))
-      }
-      .alignItems(HorizontalAlign.Start)
-
-      Blank()
-
-      Row({ space: 5 }) {
-        Circle()
-          .width(5)
-          .height(5)
-          .fill(this.coreReady ? $r('app.color.veil_ok') : $r('app.color.veil_warn'))
-        Text(coreStateLabel(this.coreState))
-          .fontSize(10)
-          .fontColor($r('app.color.veil_text_dim'))
-      }
-      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-      .borderRadius(10)
-      .backgroundColor($r('app.color.veil_surface_alt'))
-    }
-    .width('100%')
-    .padding({ left: 18, right: 18, top: 8, bottom: 8 })
-    .alignItems(VerticalAlign.Center)
-  }
-
-  @Builder
   offlineBanner() {
-    Row({ space: 10 }) {
-      Column({ space: 2 }) {
-        Text('核心不可用')
+    Column() {
+      Row({ space: 12 }) {
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Circle()
+              .width(7)
+              .height(7)
+              .fill($r('app.color.veil_err'))
+            Text('后台核心暂未就绪')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.veil_text'))
+          }
+          Text(CoreClient.get().getLastError().length > 0 ?
+            CoreClient.get().getLastError() : '点击重试以重新拉起 VPN 扩展进程')
+            .fontSize(11)
+            .fontColor($r('app.color.veil_text_faint'))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text(this.retrying ? '启动中' : '重试启动')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.veil_text'))
-        Text(CoreClient.get().getLastError().length > 0 ?
-          CoreClient.get().getLastError() : '正在等待 VPN 扩展进程就绪')
-          .fontSize(10)
-          .fontColor($r('app.color.veil_text_faint'))
-          .maxLines(2)
+          .fontColor('#FFFFFF')
+          .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.veil_teal'))
+          .onClick(() => {
+            this.retry();
+          })
       }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      Text(this.retrying ? '连接中' : '重试')
-        .fontSize(12)
-        .fontColor($r('app.color.veil_teal'))
-        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-        .borderRadius(10)
-        .border({ width: 0.5, color: $r('app.color.veil_hairline') })
-        .onClick(() => {
-          this.retry();
-        })
+      .width('100%')
+      .padding(14)
+      .borderRadius(16)
+      .backgroundColor($r('app.color.veil_surface'))
+      .border({ width: 0.5, color: themeOf(this.dark).err + '55' })
     }
     .width('100%')
-    .padding(12)
-    .margin({ left: 18, right: 18, bottom: 6 })
-    .borderRadius(14)
-    .backgroundColor($r('app.color.veil_surface_alt'))
-    .border({ width: 0.5, color: $r('app.color.veil_hairline') })
+    .padding({ left: 16, right: 16, top: 8, bottom: 2 })
   }
 
   build() {
     Column() {
-      this.header()
-
-      if (!this.coreReady) {
+      if (this.coreState === CoreState.Unavailable) {
         this.offlineBanner()
       }
 
@@ -209,18 +200,21 @@ struct Index {
         .tabBar(this.tabItem(3, TAB_LABELS[3]))
       }
       .barMode(BarMode.Fixed)
-      .barHeight(54)
+      .barHeight(58)
       .barBackgroundColor($r('app.color.veil_surface'))
       .divider({ strokeWidth: 0.5, color: $r('app.color.veil_hairline') })
       .scrollable(false)
       .animationDuration(180)
       .layoutWeight(1)
       .onChange((index: number) => {
-        this.tabSelection = index;
+        if (this.tabSelection !== index) {
+          this.tabSelection = index;
+        }
       })
     }
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.veil_bg'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

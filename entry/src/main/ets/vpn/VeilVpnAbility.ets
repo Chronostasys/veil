@@ -14,49 +14,56 @@ interface ShimReply {
   error?: string;
 }
 
-const CONNECT_TRIES = 20;
-const CONNECT_DELAY_MS = 250;
+const BACKOFF_INITIAL_MS = 250;
+const BACKOFF_MAX_MS = 5000;
 
 /**
- * The VPN extension is the RPC *host*.
+ * Process-wide VPN host state.
  *
- * It is the only process that loads libveilcore.so (through the NAPI shim), it
- * owns the tun fd returned by VpnConnection.create(), and it answers the core's
- * host requests:
- *
- *   protect  {fd}  -> vpnConnection.protect(fd)
- *   tun_up   {mtu} -> createVpnConnection + create() -> {fd}
- *   tun_down {}    -> destroy()
- *
- * The UI process talks to the same core over the same socket; it just never
- * sees host requests.
+ * HarmonyOS can instantiate VeilVpnAbility more than once in the same process
+ * (e.g. desktop card wakeups while the app also calls startVpnExtensionAbility).
+ * Keeping ONE shared LocalRpc host channel and ref-counting active instances
+ * fixes two critical drop causes:
+ *   1) Eliminates the 1-second host ping-pong disconnect loop between instances.
+ *   2) Prevents an old/idle instance's onDestroy() from tearing down the live
+ *      VpnConnection while another instance is still active.
  */
-// Process-wide VPN state. The extension can be instantiated more than once in
-// the same process (e.g. the desktop card starts it while the app also does),
-// and only one instance owns the tun. Sharing the VpnConnection across
-// instances keeps protect() working no matter which instance answers.
 let sharedConn: vpnExtension.VpnConnection | null = null;
 let sharedTunFd: number = -1;
+let sharedRpc: LocalRpc = new LocalRpc();
+let sharedSocketPath: string = '';
+let activeInstances: number = 0;
+let currentOwner: VeilVpnAbility | null = null;
+let hostConnectInFlight: boolean = false;
+let hostReconnectTimer: number = -1;
+let hostHookInstalled: boolean = false;
 
 export default class VeilVpnAbility extends VpnExtensionAbility {
-  private rpc: LocalRpc = new LocalRpc();
-  private shuttingDown: boolean = false;
-
   onCreate(_want: Want): void {
     const filesDir: string = this.context.filesDir;
     const configPath: string = filesDir + '/config.json';
     const socketPath: string = filesDir + '/veil.sock';
-    hilog.info(0x0000, TAG, 'onCreate, filesDir=%{public}s', filesDir);
+    activeInstances += 1;
+    currentOwner = this;
+    sharedSocketPath = socketPath;
+    hilog.info(0x0000, TAG, 'onCreate, active=%{public}d filesDir=%{public}s', activeInstances, filesDir);
 
-    this.rpc.onHostRequest((req: HostRequest, done: (ok: boolean, result: Object, error: string) => void) => {
-      this.handleHostRequest(req, done);
-    });
-    this.rpc.onClose((reason: string) => {
-      hilog.warn(0x0000, TAG, 'socket closed: %{public}s', reason);
-      if (!this.shuttingDown) {
-        this.scheduleReconnect(socketPath);
-      }
-    });
+    if (!hostHookInstalled) {
+      hostHookInstalled = true;
+      sharedRpc.onHostRequest((req: HostRequest, done: (ok: boolean, result: Object, error: string) => void) => {
+        if (currentOwner !== null) {
+          currentOwner.handleHostRequest(req, done);
+        } else {
+          done(false, new EmptyObject(), 'VPN 宿主尚未就绪');
+        }
+      });
+      sharedRpc.onClose((reason: string) => {
+        hilog.warn(0x0000, TAG, 'host socket closed: %{public}s', reason);
+        if (activeInstances > 0) {
+          scheduleHostReconnect();
+        }
+      });
+    }
 
     const reply: string = veil.start(configPath, socketPath);
     const shim: ShimReply = JSON.parse(reply) as ShimReply;
@@ -64,54 +71,35 @@ export default class VeilVpnAbility extends VpnExtensionAbility {
       hilog.error(0x0000, TAG, 'core start failed: %{public}s',
         shim.error === undefined ? 'unknown' : shim.error);
     }
-    this.connectHost(socketPath);
+
+    if (!sharedRpc.isOpen()) {
+      ensureHostConnected();
+    }
   }
 
   onDestroy(): void {
-    hilog.info(0x0000, TAG, 'onDestroy');
-    this.shuttingDown = true;
-    this.rpc.close();
+    activeInstances = Math.max(0, activeInstances - 1);
+    hilog.info(0x0000, TAG, 'onDestroy, remaining active=%{public}d', activeInstances);
+    if (currentOwner === this) {
+      currentOwner = null;
+    }
+    // Only tear down the shared VPN tunnel and host socket when the LAST
+    // instance in this process is destroyed; otherwise an idle/old instance
+    // being reaped by HarmonyOS would drop a live proxy session.
+    if (activeInstances > 0) {
+      return;
+    }
+    if (hostReconnectTimer >= 0) {
+      clearTimeout(hostReconnectTimer);
+      hostReconnectTimer = -1;
+    }
+    sharedRpc.close();
     if (sharedConn !== null) {
       sharedConn.destroy().catch((_e: Error): void => {
       });
       sharedConn = null;
     }
     sharedTunFd = -1;
-    // Do NOT call veil.shutdown() here. The extension can be recreated while a
-    // previous instance is still tearing down (card taps used to trigger that);
-    // shutting the core down from onDestroy made the UI report "核心不可用"
-    // even though the process and the tunnel were fine. The core dies with the
-    // process, and VeilStart() is idempotent if an instance is reused.
-  }
-
-  // -- socket side ----------------------------------------------------------
-
-  private async connectHost(socketPath: string): Promise<void> {
-    for (let attempt = 0; attempt < CONNECT_TRIES; attempt++) {
-      if (this.shuttingDown) {
-        return;
-      }
-      try {
-        await this.rpc.connect(socketPath, 1500);
-        await this.rpc.hello();
-        hilog.info(0x0000, TAG, 'host connected to core (attempt %{public}d)', attempt + 1);
-        return;
-      } catch (err) {
-        const re: RpcError = err as RpcError;
-        if (attempt === CONNECT_TRIES - 1) {
-          hilog.error(0x0000, TAG, 'host connect gave up: %{public}s', re.message);
-        }
-      }
-      await sleep(CONNECT_DELAY_MS);
-    }
-  }
-
-  private scheduleReconnect(socketPath: string): void {
-    setTimeout(() => {
-      if (!this.shuttingDown) {
-        this.connectHost(socketPath);
-      }
-    }, 1000);
   }
 
   // -- host requests --------------------------------------------------------
@@ -139,9 +127,6 @@ export default class VeilVpnAbility extends VpnExtensionAbility {
     const params: ProtectParams = (req.params === undefined ? new EmptyObject() : req.params) as ProtectParams;
     const fd: number = params.fd === undefined ? -1 : params.fd;
     if (sharedConn === null) {
-      // A fresh instance (card-started) may answer before any instance created
-      // the connection. protect() only needs the VpnConnection object, so create
-      // it here instead of failing every dial.
       try {
         sharedConn = vpnExtension.createVpnConnection(this.context);
         hilog.info(0x0000, TAG, 'lazily created VpnConnection for protect');
@@ -166,26 +151,24 @@ export default class VeilVpnAbility extends VpnExtensionAbility {
 
   private async doTunUp(req: HostRequest,
     done: (ok: boolean, result: Object, error: string) => void): Promise<void> {
-    if (sharedTunFd >= 0 && sharedConn !== null) {
-      // Idempotent: the core may ask again after a restart.
+    if (sharedTunFd >= 3 && sharedConn !== null) {
+      // Go netstack dups the fd instead of closing our original descriptor, so
+      // returning the live fd here is safe across engine restarts.
       const existing: TunUpResult = { fd: sharedTunFd };
       done(true, existing, '');
       return;
     }
     const params: TunUpParams = (req.params === undefined ? new EmptyObject() : req.params) as TunUpParams;
-    const mtu: number = params.mtu === undefined || params.mtu <= 0 ? 1400 : params.mtu;
+    const mtu: number = params.mtu === undefined || params.mtu <= 0 ? 1280 : Math.min(params.mtu, 1280);
     const ipv4: string = params.ipv4 === undefined || params.ipv4.length === 0 ? '172.19.0.1' : params.ipv4;
     const dns: string = params.dns === undefined || params.dns.length === 0 ? '172.19.0.2' : params.dns;
 
     try {
-      // Reuse the connection protect() may have lazily created: two VpnConnection
-      // objects fight over the single VPN slot and create() then returns an
-      // unusable fd (0), which starts an engine on stdin and kills the host.
       if (sharedConn === null) {
         sharedConn = vpnExtension.createVpnConnection(this.context);
       }
       const conn: vpnExtension.VpnConnection = sharedConn;
-      const config: vpnExtension.VpnConfig = buildVpnConfig(mtu, ipv4, dns);
+      const config: vpnExtension.VpnConfig = buildVpnConfig(mtu, ipv4, dns, params);
       const fd: number = await conn.create(config);
       if (fd < 3) {
         throw new Error('create() returned unusable fd ' + fd.toString());
@@ -196,9 +179,6 @@ export default class VeilVpnAbility extends VpnExtensionAbility {
       done(true, result, '');
     } catch (err) {
       const be: BusinessError = err as BusinessError;
-      // Release the half-created connection: leaving it alive makes the next
-      // create() fail ("vpn already exists") and every protect() afterwards
-      // targets a connection the system no longer accepts.
       const stale: vpnExtension.VpnConnection | null = sharedConn;
       sharedConn = null;
       sharedTunFd = -1;
@@ -229,11 +209,52 @@ export default class VeilVpnAbility extends VpnExtensionAbility {
   }
 }
 
+async function ensureHostConnected(): Promise<void> {
+  if (hostConnectInFlight || sharedRpc.isOpen() || activeInstances <= 0) {
+    return;
+  }
+  hostConnectInFlight = true;
+  let delayMs: number = BACKOFF_INITIAL_MS;
+  let attempt: number = 0;
+  try {
+    // Keep retrying with bounded exponential backoff while an instance is
+    // alive; never permanently give up after 5s.
+    while (activeInstances > 0 && !sharedRpc.isOpen()) {
+      attempt += 1;
+      try {
+        await sharedRpc.connect(sharedSocketPath, 1500);
+        await sharedRpc.hello();
+        hilog.info(0x0000, TAG, 'host connected to core (attempt %{public}d)', attempt);
+        return;
+      } catch (err) {
+        const re: RpcError = err as RpcError;
+        if (attempt === 1 || attempt % 10 === 0) {
+          hilog.warn(0x0000, TAG, 'host connect attempt %{public}d failed: %{public}s', attempt, re.message);
+        }
+      }
+      await sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, BACKOFF_MAX_MS);
+    }
+  } finally {
+    hostConnectInFlight = false;
+  }
+}
+
+function scheduleHostReconnect(): void {
+  if (hostReconnectTimer >= 0 || hostConnectInFlight || activeInstances <= 0) {
+    return;
+  }
+  hostReconnectTimer = setTimeout(() => {
+    hostReconnectTimer = -1;
+    ensureHostConnected();
+  }, 600);
+}
+
 /** Placeholder result object; JSON.stringify turns it into {}. */
 class EmptyObject {
 }
 
-function buildVpnConfig(mtu: number, ipv4: string, dns: string): vpnExtension.VpnConfig {
+function buildVpnConfig(mtu: number, ipv4: string, dns: string, params: TunUpParams): vpnExtension.VpnConfig {
   const address: vpnExtension.LinkAddress = {
     address: { address: ipv4, family: 1 },
     prefixLength: 30
@@ -245,13 +266,6 @@ function buildVpnConfig(mtu: number, ipv4: string, dns: string): vpnExtension.Vp
     hasGateway: false,
     isDefaultRoute: true
   };
-  const route6: vpnExtension.RouteInfo = {
-    interface: 'vpn-tun',
-    destination: { address: { address: '::', family: 2 }, prefixLength: 0 },
-    gateway: { address: '::', family: 2 },
-    hasGateway: false,
-    isDefaultRoute: true
-  };
   const config: vpnExtension.VpnConfig = {
     addresses: [address],
     routes: [route4],
@@ -259,6 +273,12 @@ function buildVpnConfig(mtu: number, ipv4: string, dns: string): vpnExtension.Vp
     mtu: mtu,
     isIPv6Accepted: false
   };
+  if (params.bypass_apps !== undefined && params.bypass_apps.length > 0) {
+    config.blockedApplications = params.bypass_apps;
+  }
+  if (params.allow_apps !== undefined && params.allow_apps.length > 0) {
+    config.acceptedApplications = params.allow_apps;
+  }
   return config;
 }
 

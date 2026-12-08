@@ -22,15 +22,15 @@ export interface ThemeColors {
 
 export function darkTheme(): ThemeColors {
   const c: ThemeColors = {
-    bg: '#0B0D10',
-    surface: '#12151B',
-    surfaceAlt: '#1A1F27',
-    hairline: '#232A35',
-    text: '#E9EEF6',
-    textDim: '#8B94A5',
-    textFaint: '#59616F',
-    teal: '#5EEAD4',
-    indigo: '#6366F1',
+    bg: '#090C10',
+    surface: '#12161F',
+    surfaceAlt: '#1A202C',
+    hairline: '#252D3D',
+    text: '#F1F5F9',
+    textDim: '#94A3B8',
+    textFaint: '#7C8798',
+    teal: '#2DD4BF',
+    indigo: '#818CF8',
     ok: '#34D399',
     warn: '#FBBF24',
     err: '#F87171'
@@ -40,15 +40,15 @@ export function darkTheme(): ThemeColors {
 
 export function lightTheme(): ThemeColors {
   const c: ThemeColors = {
-    bg: '#F4F6F9',
+    bg: '#F2F4F8',
     surface: '#FFFFFF',
-    surfaceAlt: '#EDF0F5',
-    hairline: '#E2E6EE',
-    text: '#0E1218',
-    textDim: '#5B6474',
-    textFaint: '#96A0B0',
-    teal: '#0E9F8E',
-    indigo: '#5B5BE6',
+    surfaceAlt: '#EAEFF6',
+    hairline: '#DFE5EF',
+    text: '#0F172A',
+    textDim: '#475569',
+    textFaint: '#64748B',
+    teal: '#0D9488',
+    indigo: '#4F46E5',
     ok: '#059669',
     warn: '#D97706',
     err: '#DC2626'
@@ -89,12 +89,32 @@ export function phaseLabel(phase: string): string {
     return '正在停止';
   }
   if (phase === 'degraded') {
-    return '部分可用';
+    return '连接降级';
   }
   if (phase === 'failed') {
     return '启动失败';
   }
   return '未连接';
+}
+
+export function modeLabel(mode: string): string {
+  if (mode === 'global') {
+    return '全局代理';
+  }
+  if (mode === 'direct') {
+    return '全部直连';
+  }
+  return '规则分流';
+}
+
+export function modeDescription(mode: string): string {
+  if (mode === 'global') {
+    return '所有流量经由所选代理节点转发';
+  }
+  if (mode === 'direct') {
+    return '所有流量直接访问，不经由代理节点';
+  }
+  return '中国大陆域名与 IP 直连，海外流量走代理';
 }
 
 /** Delay → colour bucket, shared by the node list and the status card. */

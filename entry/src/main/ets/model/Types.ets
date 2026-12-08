@@ -358,6 +358,10 @@ export interface TunUpParams {
   ipv4?: string;
   ipv6?: string;
   dns?: string;
+  bypass_lan?: boolean;
+  routes?: string[];
+  bypass_apps?: string[];
+  allow_apps?: string[];
 }
 
 /** result of a successful "tun_up" */
@@ -395,7 +399,7 @@ export function emptyTun(): TunStatus {
 
 export function emptyHealth(): Health {
   const h: Health = {
-    heartbeat_ago_ms: 0, goroutines: 0, open_fds: 0, heap_mb: 0, restarts: 0, started_unix: 0
+    heartbeat_ago_ms: -1, goroutines: 0, open_fds: 0, heap_mb: 0, restarts: 0, started_unix: 0
   };
   return h;
 }
@@ -412,7 +416,7 @@ export function emptyDns(): DNSStatus {
 
 export function emptyConfig(): VeilConfig {
   const tun: TunConfig = {
-    mtu: 1400, ipv4: '172.19.0.1', dns: '172.19.0.2', auto_route: true, bypass_lan: true
+    mtu: 1280, ipv4: '172.19.0.1', dns: '172.19.0.2', auto_route: true, bypass_lan: true
   };
   const dns: DNSConfig = { enable: true, servers: [], cache: true };
   const c: VeilConfig = {
@@ -476,6 +480,25 @@ export function normalizeConfig(raw: VeilConfig): VeilConfig {
     }
   }
   return c;
+}
+
+/** Human-readable name (remark || tag) of the currently active node. */
+export function activeNodeName(s: Status): string {
+  const groups: GroupStatus[] = s.groups === undefined || s.groups === null ? [] : s.groups;
+  for (let i = 0; i < groups.length; i++) {
+    const g: GroupStatus = groups[i];
+    if (g.now !== undefined && g.now.length > 0) {
+      const members: NodeStatus[] = g.members === undefined || g.members === null ? [] : g.members;
+      for (let j = 0; j < members.length; j++) {
+        if (members[j].tag === g.now) {
+          const r: string | undefined = members[j].remark;
+          return r !== undefined && r.length > 0 ? r : members[j].tag;
+        }
+      }
+      return g.now;
+    }
+  }
+  return '未选择节点';
 }
 
 export function emptyStatus(): Status {

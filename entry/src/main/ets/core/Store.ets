@@ -4,13 +4,14 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CoreClient } from './CoreClient';
 import { formatBytes, formatRate } from './Format';
-import { Phase, Status } from '../model/Types';
+import { activeNodeName, emptyStatus, normalizeStatus, Phase, Status } from '../model/Types';
 
 const TAG = 'VeilStore';
 
 /** AppStorage keys shared by every screen (and written optimistically on tap). */
 export const K_STATUS: string = 'veilStatus';
 export const K_MODE: string = 'veilMode';
+export const K_TAB: string = 'veilActiveTab';
 
 /** Data the desktop card renders; field names must match VeilCard's props. */
 export class CardData {
@@ -48,28 +49,20 @@ function labelOf(phase: string): string {
 
 function accentOf(phase: string): string {
   if (phase === Phase.RUNNING) {
-    return '#5EEAD4';
+    return '#14B8A6';
   }
   if (phase === Phase.DEGRADED) {
-    return '#FBBF24';
+    return '#F59E0B';
   }
   if (phase === Phase.STARTING || phase === Phase.STOPPING) {
-    return '#818CF8';
+    return '#6366F1';
   }
   if (phase === Phase.FAILED) {
-    return '#F87171';
+    return '#EF4444';
   }
   return '#64748B';
 }
 
-/**
- * Store — one source of truth for status/mode across every screen.
- *
- * Screens read `@StorageProp(K_MODE)` / `@StorageProp(K_STATUS)` instead of
- * keeping their own copies, so a mode switch on the rules tab is visible on the
- * home tab immediately. Writes are optimistic (state changes on tap, rollback on
- * error) and every successful write also refreshes the desktop cards.
- */
 export class Store {
   private static inst: Store | null = null;
 
@@ -80,12 +73,19 @@ export class Store {
     return Store.inst;
   }
 
+  /** Clears stale status when the core disconnects so UI never lies. */
+  resetOffline(): void {
+    AppStorage.setOrCreate(K_STATUS, emptyStatus());
+  }
+
   /** Pulls status once and publishes it. */
   async refresh(): Promise<Status | null> {
     try {
-      const s: Status = await CoreClient.get().status();
+      const s: Status = normalizeStatus(await CoreClient.get().status());
       AppStorage.setOrCreate(K_STATUS, s);
-      AppStorage.setOrCreate(K_MODE, s.mode);
+      if (s.mode.length > 0) {
+        AppStorage.setOrCreate(K_MODE, s.mode);
+      }
       return s;
     } catch (err) {
       return null;
@@ -94,12 +94,13 @@ export class Store {
 
   /** Optimistically sets the mode locally, then confirms with the core. */
   async setMode(mode: string): Promise<void> {
-    const prev: string = AppStorage.get<string>(K_MODE) as string;
+    const rawPrev: string | undefined = AppStorage.get<string>(K_MODE);
+    const prev: string = rawPrev !== undefined && rawPrev.length > 0 ? rawPrev : 'rule';
     AppStorage.setOrCreate(K_MODE, mode);
     try {
-      const s: Status = await CoreClient.get().setMode(mode);
+      const s: Status = normalizeStatus(await CoreClient.get().setMode(mode));
       AppStorage.setOrCreate(K_STATUS, s);
-      AppStorage.setOrCreate(K_MODE, s.mode);
+      AppStorage.setOrCreate(K_MODE, s.mode.length > 0 ? s.mode : mode);
       this.pushCards(s);
     } catch (err) {
       AppStorage.setOrCreate(K_MODE, prev);
@@ -144,7 +145,7 @@ export class Store {
 
   /** Rotates to the next member of the group holding the active node. */
   async rotateNode(): Promise<void> {
-    const s: Status = await CoreClient.get().status();
+    const s: Status = normalizeStatus(await CoreClient.get().status());
     for (let i = 0; i < s.groups.length; i++) {
       const g = s.groups[i];
       if (g.members.length === 0) {
@@ -164,13 +165,18 @@ export class Store {
   }
 
   /** Pushes the current state into every desktop card (best effort). */
-  async pushCards(s: Status): Promise<void> {
+  async pushCards(rawStatus: Status): Promise<void> {
     try {
-      // Form ids are only known to the extension, which records them in the
-      // shared preferences store; this process reads them back.
+      const s: Status = normalizeStatus(rawStatus);
       const ctx: common.UIAbilityContext | null = CoreClient.get().abilityContext();
       if (ctx === null) {
         return;
+      }
+      // Drop cross-process in-memory cache so newly added card formIds from
+      // the :form process are always observed.
+      try {
+        await preferences.removePreferencesFromCache(ctx, 'veil_cards');
+      } catch (_e) {
       }
       const store = await preferences.getPreferences(ctx, 'veil_cards');
       const raw: string = await store.get('formIds', '[]') as string;
@@ -189,16 +195,11 @@ export class Store {
       data.totalDown = formatBytes(s.traffic.down);
       data.totalUp = formatBytes(s.traffic.up);
       data.mode = s.mode.length > 0 ? s.mode : 'rule';
+      data.node = activeNodeName(s);
       for (let i = 0; i < s.groups.length; i++) {
-        if (s.groups[i].now.length > 0) {
-          data.node = s.groups[i].now;
-        }
         data.nodeCount += s.groups[i].members.length;
       }
-      // Keep the snapshot the card renders on first show (it reads this
-      // synchronously in onAddForm).
       try {
-        const store = await preferences.getPreferences(ctx, 'veil_cards');
         await store.put('lastData', JSON.stringify(data));
         await store.flush();
       } catch (err) {
