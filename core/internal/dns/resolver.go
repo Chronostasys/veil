@@ -19,7 +19,6 @@ import (
 
 	mdns "github.com/miekg/dns"
 
-	"veil/internal/config"
 	"veil/internal/transport"
 )
 
@@ -37,22 +36,33 @@ const (
 	maxTTL = 3600
 )
 
-// state holds everything the resolver needs besides cfg/log/dial. It lives
-// here (rather than in dns.go) so the public API file stays untouched.
+// state holds everything the resolver needs besides cfg/log/hooks.
 type state struct {
-	mu     sync.Mutex
-	order  *list.List               // front = most recently used
-	items  map[string]*list.Element // key -> element holding *cacheEntry
-	flight map[string]*flight
+	mu          sync.Mutex
+	order       *list.List               // front = most recently used
+	items       map[string]*list.Element // key -> element holding *cacheEntry
+	flight      map[string]*flight
+	httpClients map[string]*http.Client // detour key -> pooled DoH client
 
 	udpWarn sync.Once
 }
 
 func newState() *state {
 	return &state{
-		order:  list.New(),
-		items:  make(map[string]*list.Element),
-		flight: make(map[string]*flight),
+		order:       list.New(),
+		items:       make(map[string]*list.Element),
+		flight:      make(map[string]*flight),
+		httpClients: make(map[string]*http.Client),
+	}
+}
+
+func (st *state) close() {
+	st.mu.Lock()
+	clients := st.httpClients
+	st.httpClients = nil
+	st.mu.Unlock()
+	for _, c := range clients {
+		c.CloseIdleConnections()
 	}
 }
 
@@ -71,8 +81,7 @@ type flight struct {
 	err   error
 }
 
-// states maps *Resolver to its mutable state, so dns.go's public struct stays
-// untouched.
+// states maps *Resolver to its mutable state. Cleaned up in Resolver.Close().
 var states sync.Map // *Resolver -> *state
 
 func (r *Resolver) state() *state {
@@ -139,8 +148,9 @@ func (st *state) cacheLen() int {
 }
 
 // lookup resolves host, serving from cache and collapsing concurrent identical
-// queries into one upstream round trip.
-func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+// queries into one upstream round trip. When directOnly is true, only direct
+// (non-proxy) upstreams are used, with fallback to protected domestic UDP DNS.
+func (r *Resolver) lookup(ctx context.Context, host string, directOnly bool) ([]netip.Addr, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -151,16 +161,20 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 	if ip, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
 		return []netip.Addr{ip.Unmap()}, nil
 	}
+	cacheKey := name
+	if directOnly {
+		cacheKey = "direct:" + name
+	}
 	st := r.state()
 	useCache := r.cfg.Cache
 	if useCache {
-		if addrs, err, ok := st.cacheGet(name); ok {
+		if addrs, err, ok := st.cacheGet(cacheKey); ok {
 			return addrs, err
 		}
 	}
 
 	st.mu.Lock()
-	if f, ok := st.flight[name]; ok {
+	if f, ok := st.flight[cacheKey]; ok {
 		st.mu.Unlock()
 		select {
 		case <-f.done:
@@ -170,41 +184,71 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 		}
 	}
 	f := &flight{done: make(chan struct{})}
-	st.flight[name] = f
+	st.flight[cacheKey] = f
 	st.mu.Unlock()
 
-	addrs, ttl, err := r.resolve(ctx, name)
-	if err == nil && len(addrs) == 0 {
-		err = fmt.Errorf("dns: no addresses for %s", name)
-	}
-	if useCache && ctx.Err() == nil {
-		ent := &cacheEntry{key: name, addrs: addrs, expires: time.Now().Add(ttl)}
-		if err != nil {
-			ent.addrs = nil
-			ent.err = err
-			ent.expires = time.Now().Add(negativeTTL)
+	// Detach the shared upstream flight from any single caller's cancellation
+	// so one short-deadline caller cannot abort a lookup others are awaiting.
+	go func() {
+		fctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		defer cancel()
+		addrs, ttl, err := r.resolve(fctx, name, directOnly)
+		if err == nil && len(addrs) == 0 {
+			err = fmt.Errorf("dns: no addresses for %s", name)
 		}
-		st.cachePut(ent)
-	}
+		if useCache && fctx.Err() == nil {
+			ent := &cacheEntry{key: cacheKey, addrs: addrs, expires: time.Now().Add(ttl)}
+			if err != nil {
+				ent.addrs = nil
+				ent.err = err
+				ent.expires = time.Now().Add(negativeTTL)
+			}
+			st.cachePut(ent)
+		}
+		st.mu.Lock()
+		delete(st.flight, cacheKey)
+		st.mu.Unlock()
+		f.addrs, f.err = addrs, err
+		close(f.done)
+		if r.log != nil {
+			if err != nil {
+				r.log.Debugf("dns %s -> error: %v", cacheKey, err)
+			} else {
+				r.log.Debugf("dns %s -> %v", cacheKey, addrs)
+			}
+		}
+	}()
 
-	st.mu.Lock()
-	delete(st.flight, name)
-	st.mu.Unlock()
-	f.addrs, f.err = addrs, err
-	close(f.done)
-	if r.log != nil {
-		if err != nil {
-			r.log.Debugf("dns %s -> error: %v", name, err)
-		} else {
-			r.log.Debugf("dns %s -> %v", name, addrs)
-		}
+	select {
+	case <-f.done:
+		return f.addrs, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return addrs, err
 }
 
 // resolve walks the configured upstreams in priority order.
-func (r *Resolver) resolve(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
+func (r *Resolver) resolve(ctx context.Context, host string, directOnly bool) ([]netip.Addr, time.Duration, error) {
 	ups := r.upstreamsFor(host)
+	if directOnly {
+		var direct []upstream
+		for _, u := range ups {
+			if isDirectDetour(u.detour) {
+				direct = append(direct, u)
+			}
+		}
+		if len(direct) == 0 {
+			// Fallback to protected domestic public DNS so direct lookups work
+			// even if the user only configured proxy-detour DNS servers.
+			for _, addr := range []string{"https://doh.pub/dns-query", "udp://223.5.5.5:53", "udp://119.29.29.29:53"} {
+				if u, err := parseUpstream(addr); err == nil {
+					u.detour = "direct"
+					direct = append(direct, u)
+				}
+			}
+		}
+		ups = direct
+	}
 	if len(ups) == 0 {
 		return nil, 0, errors.New("dns: no upstream servers configured")
 	}
@@ -223,29 +267,46 @@ func (r *Resolver) resolve(ctx context.Context, host string) ([]netip.Addr, time
 	return nil, 0, lastErr
 }
 
-// queryServer asks one upstream for A and AAAA records.
+// queryServer asks one upstream for A and AAAA records concurrently.
 func (r *Resolver) queryServer(ctx context.Context, u upstream, host string) ([]netip.Addr, time.Duration, error) {
+	type qres struct {
+		qt  uint16
+		msg *mdns.Msg
+		err error
+	}
+	qtypes := []uint16{mdns.TypeA, mdns.TypeAAAA}
+	results := make([]qres, len(qtypes))
+	var wg sync.WaitGroup
+	for i, qt := range qtypes {
+		wg.Add(1)
+		go func(idx int, qtype uint16) {
+			defer wg.Done()
+			msg, err := r.queryType(ctx, u, host, qtype)
+			results[idx] = qres{qt: qtype, msg: msg, err: err}
+		}(i, qt)
+	}
+	wg.Wait()
+
 	var (
 		addrs    []netip.Addr
 		ttl      = time.Duration(defaultTTL) * time.Second
 		firstErr error
 	)
-	for _, qt := range []uint16{mdns.TypeA, mdns.TypeAAAA} {
-		msg, err := r.queryType(ctx, u, host, qt)
-		if err != nil {
+	for _, res := range results {
+		if res.err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("dns: %s: query %s: %w", u.display, mdns.TypeToString[qt], err)
+				firstErr = fmt.Errorf("dns: %s: query %s: %w", u.display, mdns.TypeToString[res.qt], res.err)
 			}
 			continue
 		}
-		switch msg.Rcode {
+		switch res.msg.Rcode {
 		case mdns.RcodeSuccess:
-			got := collectAddrs(msg, qt)
+			got := collectAddrs(res.msg, res.qt)
 			if len(got) == 0 {
 				continue
 			}
 			addrs = appendUnique(addrs, got...)
-			if t := minTTL(msg); t > 0 && t < ttl {
+			if t := minTTL(res.msg); t > 0 && t < ttl {
 				ttl = t
 			}
 		case mdns.RcodeNameError:
@@ -254,7 +315,7 @@ func (r *Resolver) queryServer(ctx context.Context, u upstream, host string) ([]
 			}
 		default:
 			if firstErr == nil {
-				firstErr = fmt.Errorf("dns: %s: rcode %s for %s", u.display, mdns.RcodeToString[msg.Rcode], host)
+				firstErr = fmt.Errorf("dns: %s: rcode %s for %s", u.display, mdns.RcodeToString[res.msg.Rcode], host)
 			}
 		}
 	}
@@ -287,11 +348,29 @@ func (r *Resolver) queryType(ctx context.Context, u upstream, host string, qtype
 	}
 }
 
-// queryUDP sends a plain UDP query. When a detour dialer is installed a stream
-// connection cannot carry UDP, so we try DNS-over-TCP through the detour first
-// and fall back to a direct UDP socket (warning once).
+func isDirectDetour(detour string) bool {
+	return detour == "" || strings.EqualFold(detour, "direct")
+}
+
+// useProxyDetour reports whether upstream u should dial through a proxy detour.
+func (r *Resolver) useProxyDetour(u upstream) bool {
+	r.hookMu.RLock()
+	dd := r.detourDial
+	legacy := r.dial
+	r.hookMu.RUnlock()
+	if dd != nil {
+		return !isDirectDetour(u.detour)
+	}
+	if !isDirectDetour(u.detour) {
+		return legacy != nil
+	}
+	return legacy != nil && u.detour == ""
+}
+
+// queryUDP sends a plain UDP query. When u specifies a proxy detour, try
+// DNS-over-TCP through that detour first and fall back to protected direct UDP.
 func (r *Resolver) queryUDP(ctx context.Context, u upstream, m *mdns.Msg) (*mdns.Msg, error) {
-	if r.dial != nil {
+	if r.useProxyDetour(u) {
 		if msg, err := r.queryTCP(ctx, u, m); err == nil {
 			return msg, nil
 		} else {
@@ -334,7 +413,7 @@ func (r *Resolver) queryUDP(ctx context.Context, u upstream, m *mdns.Msg) (*mdns
 }
 
 func (r *Resolver) queryTCP(ctx context.Context, u upstream, m *mdns.Msg) (*mdns.Msg, error) {
-	conn, err := r.streamConn(ctx, "tcp", u.addr)
+	conn, err := r.streamConn(ctx, u, "tcp", u.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -344,28 +423,17 @@ func (r *Resolver) queryTCP(ctx context.Context, u upstream, m *mdns.Msg) (*mdns
 
 func (r *Resolver) queryTLS(ctx context.Context, u upstream, m *mdns.Msg) (*mdns.Msg, error) {
 	tlsCfg := &tls.Config{ServerName: u.serverName(), MinVersion: tls.VersionTLS12}
-	var conn net.Conn
-	if r.dial != nil {
-		raw, err := r.dial(ctx, "tcp", u.addr)
-		if err != nil {
-			return nil, err
-		}
-		tc := tls.Client(raw, tlsCfg)
-		if err := tc.HandshakeContext(ctx); err != nil {
-			raw.Close()
-			return nil, err
-		}
-		conn = tc
-	} else {
-		td := &tls.Dialer{NetDialer: transport.NewDialer(), Config: tlsCfg}
-		c, err := td.DialContext(ctx, "tcp", u.addr)
-		if err != nil {
-			return nil, err
-		}
-		conn = c
+	raw, err := r.streamConn(ctx, u, "tcp", u.addr)
+	if err != nil {
+		return nil, err
 	}
-	defer conn.Close()
-	return exchangeStream(conn, m, attemptDeadline(ctx))
+	tc := tls.Client(raw, tlsCfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	defer tc.Close()
+	return exchangeStream(tc, m, attemptDeadline(ctx))
 }
 
 func (r *Resolver) queryDOH(ctx context.Context, u upstream, m *mdns.Msg) (*mdns.Msg, error) {
@@ -382,15 +450,14 @@ func (r *Resolver) queryDOH(ctx context.Context, u upstream, m *mdns.Msg) (*mdns
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
-	client := r.httpClient()
-	defer client.CloseIdleConnections()
+	client := r.httpClient(u)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("dns: %s: http status %d", u.display, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
@@ -404,30 +471,57 @@ func (r *Resolver) queryDOH(ctx context.Context, u upstream, m *mdns.Msg) (*mdns
 	return msg, nil
 }
 
-// httpClient builds a DoH client that routes through the injected dialer.
-func (r *Resolver) httpClient() *http.Client {
-	dial := r.dial
+// httpClient returns a pooled DoH client scoped to u's detour so HTTP/2
+// connections are reused across queries instead of re-handshaking every lookup.
+func (r *Resolver) httpClient(u upstream) *http.Client {
+	key := "direct"
+	if r.useProxyDetour(u) {
+		key = "detour:" + u.detour
+	}
+	st := r.state()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.httpClients == nil {
+		st.httpClients = make(map[string]*http.Client)
+	}
+	if c, ok := st.httpClients[key]; ok {
+		return c
+	}
+	detourCopy := u
 	tr := &http.Transport{
-		Proxy:             nil,
-		ForceAttemptHTTP2: true,
-		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if dial != nil {
-				return dial(ctx, network, addr)
-			}
-			d := transport.NewDialer()
-			return d.DialContext(ctx, network, addr)
+			return r.streamConn(ctx, detourCopy, network, addr)
 		},
 	}
-	return &http.Client{Transport: tr}
+	c := &http.Client{Transport: tr}
+	st.httpClients[key] = c
+	return c
 }
 
-func (r *Resolver) streamConn(ctx context.Context, network, addr string) (net.Conn, error) {
-	if r.dial != nil {
-		return r.dial(ctx, network, addr)
+func (r *Resolver) streamConn(ctx context.Context, u upstream, network, addr string) (net.Conn, error) {
+	r.hookMu.RLock()
+	dd := r.detourDial
+	legacy := r.dial
+	r.hookMu.RUnlock()
+
+	if dd != nil {
+		if isDirectDetour(u.detour) {
+			return transport.NewDialer().DialContext(ctx, network, addr)
+		}
+		return dd(ctx, u.detour, network, addr)
 	}
-	d := transport.NewDialer()
-	return d.DialContext(ctx, network, addr)
+	if legacy != nil && !strings.EqualFold(u.detour, "direct") {
+		return legacy(ctx, network, addr)
+	}
+	return transport.NewDialer().DialContext(ctx, network, addr)
 }
 
 // exchangeStream writes a length-prefixed query and reads the reply.
@@ -475,6 +569,7 @@ type upstream struct {
 	url     string // full URL for https
 	host    string // host part (used for SNI)
 	server  string // TLS server name override, if any
+	detour  string // outbound tag; "" or "direct" = direct protected socket
 	display string
 	tag     string
 }
@@ -483,11 +578,7 @@ func (u upstream) serverName() string {
 	if u.server != "" {
 		return u.server
 	}
-	h := u.host
-	if h == "" {
-		return ""
-	}
-	return h
+	return u.host
 }
 
 // parseUpstream understands "1.1.1.1:53", "udp://", "tcp://", "tls://" and
@@ -553,7 +644,7 @@ func splitHostPort(hostport, defPort string) (string, string, error) {
 		}
 		return h, p, nil
 	}
-	// No port: add the protocol default. Wrap IPv6 literals in brackets.
+	// No port: add the protocol default.
 	h := strings.Trim(hostport, "[]")
 	return h, defPort, nil
 }
@@ -573,6 +664,7 @@ func (r *Resolver) upstreamsFor(host string) []upstream {
 			continue
 		}
 		u.tag = s.Tag
+		u.detour = s.Detour
 		if r.cfg.Final != "" && (strings.EqualFold(s.Tag, r.cfg.Final) || s.Addr == r.cfg.Final) {
 			c := u
 			final = &c
@@ -587,7 +679,7 @@ func (r *Resolver) upstreamsFor(host string) []upstream {
 	out := make([]upstream, 0, len(r.cfg.Servers)+1)
 	seen := make(map[string]bool)
 	push := func(u upstream) {
-		key := u.scheme + "|" + u.addr + u.url
+		key := u.scheme + "|" + u.addr + u.url + "|" + u.detour
 		if seen[key] {
 			return
 		}
@@ -691,8 +783,7 @@ func appendUnique(dst []netip.Addr, addrs ...netip.Addr) []netip.Addr {
 }
 
 // Exchange answers a raw DNS query. It never panics: malformed input yields a
-// FORMERR reply. A/AAAA queries are answered from lookup; anything else is
-// answered NXDOMAIN.
+// FORMERR reply.
 const fakeIPTTL = 60
 
 func (r *Resolver) Exchange(ctx context.Context, query []byte) ([]byte, error) {
@@ -704,20 +795,28 @@ func (r *Resolver) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 
 	switch q.Qtype {
 	case mdns.TypeA, mdns.TypeAAAA:
+	case mdns.TypeHTTPS, mdns.TypeSVCB:
+		// Modern browsers and mobile OSes issue HTTPS/SVCB queries alongside
+		// A/AAAA. Return empty NOERROR (not NXDOMAIN) so resolvers do not
+		// negatively cache the entire domain.
+		return replyFor(&req, mdns.RcodeSuccess, nil), nil
 	default:
 		return replyFor(&req, mdns.RcodeNameError, nil), nil
 	}
 
-	// Fake-IP: answer locally with a synthetic address and let the proxy
-	// resolve the real name. No upstream query ever leaves the device, so
-	// domestic resolvers can neither poison the answer nor see the hostname.
-	if r.fakeOn {
+	host := normalizeHost(q.Name)
+
+	// Fake-IP: answer foreign / unknown domains locally with a synthetic
+	// address so the proxy resolves them abroad without leaking or poisoning.
+	// Direct / domestic domains bypass Fake-IP and receive real domestic CDN
+	// addresses from direct DNS.
+	if r.fakeOn && !r.shouldBypassFakeIP(host) {
 		if q.Qtype == mdns.TypeAAAA {
-			// No AAAA: force clients onto IPv4 so every flow carries the
+			// No AAAA: force fake-IP flows onto IPv4 so every flow carries the
 			// domain back to us.
 			return replyFor(&req, mdns.RcodeSuccess, nil), nil
 		}
-		if ip := r.fake.ipFor(strings.TrimSuffix(q.Name, ".")); ip.IsValid() {
+		if ip := r.fake.ipFor(host); ip.IsValid() {
 			return replyFor(&req, mdns.RcodeSuccess, []mdns.RR{&mdns.A{
 				Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: fakeIPTTL},
 				A:   net.IP(ip.AsSlice()),
@@ -726,7 +825,17 @@ func (r *Resolver) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 		return replyFor(&req, mdns.RcodeNameError, nil), nil
 	}
 
-	addrs, err := r.lookup(ctx, q.Name)
+	var (
+		addrs []netip.Addr
+		err   error
+	)
+	if r.fakeOn {
+		// Bypassed Fake-IP (domestic/direct domain or direct mode): resolve via
+		// direct domestic DNS, never through the overseas proxy.
+		addrs, err = r.lookup(ctx, q.Name, true)
+	} else {
+		addrs, err = r.lookup(ctx, q.Name, false)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return replyFor(&req, mdns.RcodeServerFailure, nil), nil
@@ -749,11 +858,10 @@ func (r *Resolver) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 			})
 		}
 	}
-	rcode := mdns.RcodeSuccess
-	if len(rrs) == 0 {
-		rcode = mdns.RcodeNameError
-	}
-	return replyFor(&req, rcode, rrs), nil
+	// The domain resolved (len(addrs) > 0), so even if no records of the
+	// requested family exist (e.g. AAAA on an IPv4-only host), RFC 4074
+	// requires NOERROR with an empty answer section — NOT NXDOMAIN.
+	return replyFor(&req, mdns.RcodeSuccess, rrs), nil
 }
 
 // replyFor builds a response preserving the query's ID, question and flags.
@@ -798,14 +906,7 @@ func errorReply(query []byte, rcode int) []byte {
 		m.Id = binary.BigEndian.Uint16(query[:2])
 	}
 	m.Response = true
-	m.RecursionAvailable = true
 	m.Rcode = rcode
-	out, err := m.Pack()
-	if err != nil {
-		return nil
-	}
+	out, _ := m.Pack()
 	return out
 }
-
-// ensure config stays referenced if unused in future refactors
-var _ = config.DNSServer{}

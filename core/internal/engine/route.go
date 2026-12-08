@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"veil/internal/outbound"
@@ -17,73 +18,133 @@ func (e *Engine) route(ctx context.Context, network, target string) (outbound.Ou
 	if err != nil {
 		return nil, rules.Action{}, target, err
 	}
-	// A fake address stands for a domain: hand the name to the proxy so the
-	// lookup happens at the exit node (remote DNS), never on this device.
+
+	// Take a consistent snapshot under RLock so Reload / SetMode / SetDefault
+	// never race with the hot path.
+	e.mu.RLock()
+	router := e.router
+	resolver := e.resolver
+	needsIP := e.needsIP
+	outbounds := e.outbounds
+	defaultOB := e.defaultOB
+	e.mu.RUnlock()
+
+	// A fake address stands for a domain: recover the hostname so routing rules
+	// can inspect it and proxy outbounds receive the real domain name.
 	fromFake := false
-	if host == "" && ip.IsValid() && e.resolver != nil && e.resolver.IsFake(ip) {
-		if name, ok := e.resolver.HostFor(ip); ok {
+	if host == "" && ip.IsValid() && resolver != nil && resolver.IsFake(ip) {
+		if name, ok := resolver.HostFor(ip); ok {
 			host = name
 			ip = netip.Addr{}
 			target = net.JoinHostPort(name, fmt.Sprint(port))
 			fromFake = true
+		} else {
+			// Stale fake-IP from a previous process/cache: dialing 198.18.x.x
+			// directly would blackhole for 15s, so fail fast instead.
+			return nil, rules.Action{}, target, fmt.Errorf("stale fake-ip %s (dns cache expired)", ip)
 		}
 	}
 
 	meta := rules.Meta{Network: network, Host: host, Dst: ip, Port: port}
 
-	// IP-based rules (geoip / CIDR) need an address. Resolve once, with a
-	// short budget, and keep the domain for the outbound dial so the remote
-	// side still sees the hostname.
-	// A fake address has no real IP by design: resolving it locally would leak
-	// the name and stall for seconds. The proxy resolves it.
-	if e.needsIP && host != "" && e.resolver != nil && !fromFake {
-		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		addrs, err := e.resolver.Lookup(rctx, host)
-		cancel()
-		if err != nil {
-			e.log.Debugf("resolve %s for routing failed: %v", host, err)
-		} else if len(addrs) > 0 {
-			meta.Dst = addrs[0]
+	// Fast path: evaluate all rules ahead of the first IP rule (domain,
+	// geosite, port, network, process, or global/direct mode) with zero DNS
+	// lookup latency.
+	action, decided := router.MatchBeforeIP(meta)
+
+	// Slow path: no non-IP rule matched before an IP rule (e.g. geoip:cn or
+	// ip-cidr). Resolve via direct domestic DNS (even for Fake-IP domains that
+	// weren't in geosite:cn) so domestic domains outside the suffix list still
+	// accurately match geoip:cn / geoip:private!
+	//
+	// Crucially, if the connection still routes to a proxy outbound, we keep
+	// `target` as the original hostname so the exit node resolves it abroad
+	// with zero DNS poisoning.
+	var resolvedIP netip.Addr
+	if !decided {
+		if needsIP && host != "" && !meta.Dst.IsValid() && resolver != nil {
+			rctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+			addrs, lerr := resolver.LookupDirect(rctx, host)
+			cancel()
+			if lerr != nil {
+				e.log.Debugf("resolve %s for routing failed: %v", host, lerr)
+			} else if len(addrs) > 0 {
+				// Prefer a CN/private address if present among dual-stack results
+				// so domestic hosts with mixed records still match geoip:cn.
+				chosen := addrs[0]
+				for _, a := range addrs {
+					if rules.IsPrivateIP(a) || rules.IsCNIP(a) {
+						chosen = a
+						break
+					}
+				}
+				meta.Dst = chosen
+				resolvedIP = chosen
+			}
 		}
+		action = router.Match(meta)
 	}
 
-	action := e.router.Match(meta)
 	if action.Reject {
 		return nil, action, target, outbound.ErrRejected
 	}
-	ob := e.resolveTag(action.Outbound)
+
+	ob := resolveTagMap(outbounds, action.Outbound)
 	if ob == nil {
-		e.log.Warnf("rule %q wants unknown outbound %q, using default", action.Rule, action.Outbound)
-		e.mu.RLock()
-		ob = e.defaultOB
-		e.mu.RUnlock()
+		if action.Outbound != "" {
+			e.log.Warnf("rule %q wants unknown outbound %q, using default", action.Rule, action.Outbound)
+		}
+		ob = defaultOB
 	}
 	if ob == nil {
-		ob = e.outbounds["direct"]
+		ob = outbounds["direct"]
 	}
 	if ob == nil {
 		return nil, action, target, fmt.Errorf("no outbound available")
 	}
+
+	// When routing directly and we already resolved a real IP for a Fake-IP
+	// domain, hand the resolved IP to direct dial to avoid a duplicate lookup.
+	if strings.EqualFold(ob.Tag(), "direct") && fromFake && resolvedIP.IsValid() {
+		target = net.JoinHostPort(resolvedIP.String(), fmt.Sprint(port))
+	}
+
 	return ob, action, target, nil
 }
 
+func resolveTagMap(m map[string]outbound.Outbound, tag string) outbound.Outbound {
+	if tag == "" || m == nil {
+		return nil
+	}
+	return m[tag]
+}
+
 // resolveTarget resolves a domain to a single address for protocols that need
-// an IP (UDP association), falling back to the name itself.
+// an IP (UDP association), using direct domestic DNS to avoid proxy loops.
 func (e *Engine) resolveTarget(ctx context.Context, host string) (netip.AddrPort, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return netip.AddrPortFrom(ip, 0), nil
+		return netip.AddrPortFrom(ip.Unmap(), 0), nil
 	}
-	if e.resolver == nil {
+	e.mu.RLock()
+	resolver := e.resolver
+	e.mu.RUnlock()
+	if resolver == nil {
 		return netip.AddrPort{}, fmt.Errorf("no resolver for %q", host)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	addrs, err := e.resolver.Lookup(ctx, host)
+	addrs, err := resolver.LookupDirect(ctx, host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	if len(addrs) == 0 {
 		return netip.AddrPort{}, fmt.Errorf("no address for %q", host)
+	}
+	// Prefer IPv4 when available for widest UDP/QUIC compatibility.
+	for _, a := range addrs {
+		if a.Is4() {
+			return netip.AddrPortFrom(a, 0), nil
+		}
 	}
 	return netip.AddrPortFrom(addrs[0], 0), nil
 }

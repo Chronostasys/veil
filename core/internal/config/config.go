@@ -170,17 +170,21 @@ func Default() Config {
 			Listen: "172.19.0.2:53",
 			Cache:  true,
 			Servers: []DNSServer{
-				// Encrypted DNS, so answers cannot be poisoned. These endpoints
-				// are reachable from a mainland network (1.1.1.1/dns.google are
-				// not), which is why the Cloudflare DoH版本 timed out.
-				{Tag: "remote", Addr: "https://doh.pub/dns-query"},
-				{Tag: "backup", Addr: "https://dns.alidns.com/dns-query"},
+				// Direct encrypted domestic DNS for CN / direct domains and
+				// route-time geoip:cn checks. Remote/foreign traffic uses
+				// Fake-IP so the exit node resolves it abroad without leaking.
+				{Tag: "direct", Addr: "https://doh.pub/dns-query", Detour: "direct"},
+				{Tag: "direct-backup", Addr: "https://dns.alidns.com/dns-query", Detour: "direct"},
+				{Tag: "remote", Addr: "https://1.1.1.1/dns-query", Detour: "proxy"},
 			},
-			Final: "remote",
+			Final: "direct",
 		},
 		Rules: []Rule{
+			{Type: "geosite", Value: "private", Action: "direct"},
+			{Type: "geosite", Value: "cn", Action: "direct"},
+			{Type: "geosite", Value: "geolocation-!cn", Action: ""},
 			{Type: "geoip", Value: "private", Action: "direct"},
-			{Type: "domain-suffix", Value: "local", Action: "direct"},
+			{Type: "geoip", Value: "cn", Action: "direct"},
 			{Type: "final", Action: ""},
 		},
 	}
@@ -313,6 +317,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	migrateDNS(&c)
+	migrateDefaultRules(&c)
 	if err := c.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -338,51 +343,62 @@ func Save(path string, c Config) error {
 	return os.Rename(tmp, path)
 }
 
-// migrateDNS repairs the pre-1.0 default that sent every query to 1.1.1.1
-// without a proxy detour: on a mainland network that resolver never answers, so
-// DNS (and therefore every app) looked broken even when the tunnel worked.
+// migrateDNS repairs legacy defaults that either sent every query to 1.1.1.1
+// without a proxy detour or downgraded doh.pub to plaintext 119.29.29.29:53.
+// User-customized DNS configs (e.g. custom servers or explicit detours) are
+// preserved.
 func migrateDNS(c *Config) {
-	hasDoH := false
-	for _, srv := range c.DNS.Servers {
-		if strings.HasPrefix(srv.Addr, "https://") {
-			hasDoH = true
-		}
-	}
-	if !hasDoH {
-		// Old defaults resolved everything through a mainland UDP resolver, which
-		// poisons foreign names. Replace with encrypted DNS that is reachable
-		// from here.
-		c.DNS.Servers = []DNSServer{
-			{Tag: "remote", Addr: "https://doh.pub/dns-query"},
-			{Tag: "backup", Addr: "https://dns.alidns.com/dns-query"},
-		}
-		c.DNS.Final = "remote"
-		return
-	}
-	// An earlier default used Cloudflare, which a mainland egress cannot reach.
-	for i := range c.DNS.Servers {
-		if strings.Contains(c.DNS.Servers[i].Addr, "1.1.1.1") {
-			c.DNS.Servers[i].Addr = "https://doh.pub/dns-query"
-			c.DNS.Servers[i].Detour = ""
-		}
-	}
-	if c.DNS.Final != "remote" {
-		return
-	}
-	for _, srv := range c.DNS.Servers {
-		if srv.Detour != "" {
-			return
-		}
-	}
-	for i := range c.DNS.Servers {
-		if c.DNS.Servers[i].Tag == "remote" {
-			c.DNS.Servers[i].Addr = "119.29.29.29:53"
-		}
-	}
 	if len(c.DNS.Servers) == 0 {
-		c.DNS.Servers = []DNSServer{{Tag: "local", Addr: "223.5.5.5:53"}}
+		c.DNS.Servers = Default().DNS.Servers
+		c.DNS.Final = "direct"
+		return
 	}
-	c.DNS.Final = c.DNS.Servers[0].Tag
+	// Detect the two known legacy auto-generated shapes:
+	// 1) remote=119.29.29.29:53 + backup=alidns (from the old buggy migration)
+	// 2) remote=doh.pub (empty detour) + backup=alidns (empty detour)
+	// 3) 1.1.1.1 with empty detour
+	isLegacyDefault := true
+	for _, s := range c.DNS.Servers {
+		switch {
+		case s.Detour == "" && (strings.Contains(s.Addr, "doh.pub") ||
+			strings.Contains(s.Addr, "dns.alidns.com") ||
+			strings.Contains(s.Addr, "119.29.29.29") ||
+			strings.Contains(s.Addr, "223.5.5.5") ||
+			strings.Contains(s.Addr, "1.1.1.1")):
+		default:
+			isLegacyDefault = false
+		}
+	}
+	if isLegacyDefault {
+		c.DNS.Servers = Default().DNS.Servers
+		c.DNS.Final = "direct"
+		return
+	}
+	// For custom configs, only fix a bare 1.1.1.1 with no detour (unreachable
+	// directly in mainland China).
+	for i := range c.DNS.Servers {
+		if c.DNS.Servers[i].Detour == "" && strings.Contains(c.DNS.Servers[i].Addr, "1.1.1.1") {
+			c.DNS.Servers[i].Detour = "proxy"
+		}
+	}
+}
+
+// migrateDefaultRules upgrades the pre-split-routing 3-rule default
+// (geoip:private, domain-suffix:local, final) to the full China split-routing
+// default while leaving custom user rule sets untouched.
+func migrateDefaultRules(c *Config) {
+	if len(c.Rules) == 0 {
+		c.Rules = Default().Rules
+		return
+	}
+	if len(c.Rules) == 3 &&
+		c.Rules[0].Type == "geoip" && strings.EqualFold(c.Rules[0].Value, "private") && strings.EqualFold(c.Rules[0].Action, "direct") &&
+		c.Rules[1].Type == "domain-suffix" && strings.EqualFold(c.Rules[1].Value, "local") && strings.EqualFold(c.Rules[1].Action, "direct") &&
+		c.Rules[2].Type == "final" {
+		finalAction := c.Rules[2].Action
+		c.Rules = Default().Rules
+		c.Rules[len(c.Rules)-1].Action = finalAction
+	}
 }
 
 // StripNodeName removes the "name" suffix conventions some subscriptions use.

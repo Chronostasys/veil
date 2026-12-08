@@ -67,8 +67,24 @@ func TestCompiledMatch(t *testing.T) {
 		// --- geoip cn ---
 		{"geo cn hit", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("223.5.5.5")}, true},
 		{"geo cn hit 2", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("114.114.114.114")}, true},
-		{"geo cn miss", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("8.8.8.8")}, false},
-		{"geo cn ipv6", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("2400:3200::1")}, false},
+		{"geo cn hit tencent", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("119.29.29.29")}, true},
+		{"geo cn miss google", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("8.8.8.8")}, false},
+		{"geo cn miss cloudflare", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("1.1.1.1")}, false},
+		{"geo cn miss 14/8 apnic", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("14.0.0.1")}, false},
+		{"geo cn ipv6 ali", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("2400:3200::1")}, true},
+		{"geo cn ipv6 google", config.Rule{Type: "geoip", Value: "cn"}, Meta{Dst: addr("2001:4860:4860::8888")}, false},
+
+		// --- geosite ---
+		{"geosite cn baidu", config.Rule{Type: "geosite", Value: "cn"}, Meta{Host: "www.baidu.com"}, true},
+		{"geosite cn wechat", config.Rule{Type: "geosite", Value: "cn"}, Meta{Host: "mp.weixin.qq.com"}, true},
+		{"geosite cn huawei", config.Rule{Type: "geosite", Value: "cn"}, Meta{Host: "cloud.hicloud.com"}, true},
+		{"geosite cn tld", config.Rule{Type: "geosite", Value: "cn"}, Meta{Host: "foo.bar.cn"}, true},
+		{"geosite cn miss google", config.Rule{Type: "geosite", Value: "cn"}, Meta{Host: "www.google.com"}, false},
+		{"geosite private local", config.Rule{Type: "geosite", Value: "private"}, Meta{Host: "nas.local"}, true},
+		{"geosite private single label", config.Rule{Type: "geosite", Value: "private"}, Meta{Host: "router"}, true},
+		{"geosite notcn google", config.Rule{Type: "geosite", Value: "geolocation-!cn"}, Meta{Host: "www.google.com"}, true},
+		{"geosite notcn github", config.Rule{Type: "geosite", Value: "geolocation-!cn"}, Meta{Host: "api.github.com"}, true},
+		{"geosite notcn miss baidu", config.Rule{Type: "geosite", Value: "geolocation-!cn"}, Meta{Host: "www.baidu.com"}, false},
 
 		// --- port ---
 		{"port single", config.Rule{Type: "port", Value: "443"}, Meta{Port: 443}, true},
@@ -119,6 +135,7 @@ func TestCompileErrors(t *testing.T) {
 		{"port overflow", config.Rule{Type: "port", Value: "70000"}},
 		{"bad network", config.Rule{Type: "network", Value: "sctp"}},
 		{"bad geoip", config.Rule{Type: "geoip", Value: "us"}},
+		{"bad geosite", config.Rule{Type: "geosite", Value: "mars"}},
 		{"unknown type", config.Rule{Type: "nope", Value: "x"}},
 		{"empty suffix", config.Rule{Type: "domain-suffix", Value: "."}},
 	}
@@ -250,6 +267,43 @@ func TestEngineModes(t *testing.T) {
 func TestNewPropagatesCompileError(t *testing.T) {
 	if _, err := New([]config.Rule{{Type: "domain-regex", Value: "["}}, config.ModeRule, "x"); err == nil {
 		t.Fatal("want error from New")
+	}
+}
+
+func TestChinaSplitHelpers(t *testing.T) {
+	rs := []config.Rule{
+		{Type: "geosite", Value: "private", Action: "direct"},
+		{Type: "geosite", Value: "cn", Action: "direct"},
+		{Type: "geosite", Value: "geolocation-!cn", Action: ""},
+		{Type: "geoip", Value: "private", Action: "direct"},
+		{Type: "geoip", Value: "cn", Action: "direct"},
+		{Type: "final", Action: ""},
+	}
+	e, err := New(rs, config.ModeRule, "proxy")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !e.ShouldBypassFakeIP("www.baidu.com") {
+		t.Fatal("baidu.com should bypass fake-ip")
+	}
+	if !e.ShouldBypassFakeIP("myrouter.local") {
+		t.Fatal("myrouter.local should bypass fake-ip")
+	}
+	if e.ShouldBypassFakeIP("www.google.com") {
+		t.Fatal("google.com must use fake-ip")
+	}
+	if e.ShouldBypassFakeIP("unknown-niche-site.example") {
+		t.Fatal("unknown domain must use fake-ip until route-time geoip check")
+	}
+
+	if act, ok := e.MatchBeforeIP(Meta{Host: "www.baidu.com"}); !ok || act.Outbound != "direct" {
+		t.Fatalf("MatchBeforeIP(baidu) = %+v, %v", act, ok)
+	}
+	if act, ok := e.MatchBeforeIP(Meta{Host: "www.google.com"}); !ok || act.Outbound != "" {
+		t.Fatalf("MatchBeforeIP(google) = %+v, %v", act, ok)
+	}
+	if _, ok := e.MatchBeforeIP(Meta{Host: "unknown-niche-site.example"}); ok {
+		t.Fatal("MatchBeforeIP(unknown) should defer to IP rules")
 	}
 }
 
