@@ -151,6 +151,21 @@ func applyVLESSQuery(n *config.Node, q url.Values) {
 	switch tr.Type {
 	case "ws":
 		tr.Path = qget(q, "path", "wspath", "ws-path")
+		// Many Xray/v2rayN WS links embed ?ed=2048 inside the path parameter.
+		if pBase, pQuery, hasQ := strings.Cut(tr.Path, "?"); hasQ {
+			pq := parseQuery(pQuery)
+			if ed := qget(pq, "ed"); ed != "" {
+				if v, err := strconv.Atoi(ed); err == nil && v > 0 {
+					tr.EarlyData = v
+					pq.Del("ed")
+					if enc := pq.Encode(); enc != "" {
+						tr.Path = pBase + "?" + enc
+					} else {
+						tr.Path = pBase
+					}
+				}
+			}
+		}
 		if host := qget(q, "host", "obfsParam", "ws-host"); host != "" {
 			tr.Host = host
 			if tr.Headers == nil {
@@ -158,7 +173,7 @@ func applyVLESSQuery(n *config.Node, q url.Values) {
 			}
 			tr.Headers["Host"] = host
 		}
-		if ed := qget(q, "ed", "eh", "earlyData", "early-data"); ed != "" {
+		if ed := qget(q, "ed", "earlyData", "early-data"); ed != "" {
 			if v, err := strconv.Atoi(ed); err == nil {
 				tr.EarlyData = v
 			}

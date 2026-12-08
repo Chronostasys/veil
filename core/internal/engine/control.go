@@ -101,7 +101,8 @@ func (e *Engine) Reload(cfg config.Config) error {
 			closeAll(obs)
 			return fmt.Errorf("dns: %w", err)
 		}
-		r.SetDial(e.dnsDial)
+		r.SetDetourDial(e.dnsDialDetour)
+		r.SetDirectMatcher(e.shouldBypassFakeIP)
 		resolver = r
 	}
 
@@ -111,13 +112,13 @@ func (e *Engine) Reload(cfg config.Config) error {
 	oldGroups := e.groups
 	oldResolver := e.resolver
 	oldRouter := e.router
-	needsIP := false
-	for _, r := range cfg.Rules {
-		switch r.Type {
-		case "ip-cidr", "ip-cidr6", "geoip":
-			needsIP = true
-		}
+	ctx := e.ctx
+	if resolver != nil && oldResolver != nil {
+		// Preserve active Fake-IP mappings across reloads so OS/app DNS caches
+		// do not hit a 60s blackout.
+		resolver.ReuseFakeIP(oldResolver)
 	}
+	needsIP := router.HasIPRules()
 	e.cfg = cfg
 	e.outbounds = obs
 	e.nodes = nodes
@@ -132,15 +133,23 @@ func (e *Engine) Reload(cfg config.Config) error {
 	for _, g := range oldGroups {
 		g.stop()
 	}
+	for _, g := range groups {
+		g.start(ctx)
+	}
 	if oldResolver != nil {
 		_ = oldResolver.Close()
 	}
 	_ = oldRouter
-	// Give live connections a grace period on the old clients, then close the
-	// ones that are no longer referenced.
+	e.closeAllUDPSessions()
+	// Give live connections a grace period on the old outbound clients, then
+	// close every replaced client (comparing pointers, NOT tag names, because
+	// Reload builds fresh client instances even for unchanged tag names).
 	retired := make(map[string]outbound.Outbound)
 	for tag, ob := range old {
-		if _, keep := obs[tag]; !keep {
+		if ob == nil || ob == factoryDirect || ob == factoryReject {
+			continue
+		}
+		if cur, ok := obs[tag]; !ok || cur != ob {
 			retired[tag] = ob
 		}
 	}
@@ -243,6 +252,9 @@ func (e *Engine) ProbeAll() map[string]int {
 	e.mu.RLock()
 	obs := make(map[string]outbound.Outbound, len(e.outbounds))
 	for tag, ob := range e.outbounds {
+		if tag == "direct" || tag == "reject" {
+			continue
+		}
 		if _, isGroup := ob.(*Group); !isGroup {
 			obs[tag] = ob
 		}

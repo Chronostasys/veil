@@ -67,10 +67,13 @@ func ParseSubscription(body []byte, source string) ([]config.Node, []error) {
 	var errs []error
 
 	switch {
+	case looksLikeClash(trimmed):
+		// Check Clash YAML BEFORE "://": Clash configs almost always contain
+		// "http://..." health-check URLs in proxy-groups, which otherwise
+		// tricked ParseText into treating the YAML as share links!
+		nodes, errs = ParseClashYAML([]byte(trimmed), source)
 	case strings.Contains(trimmed, "://"):
 		nodes, errs = ParseText(trimmed)
-	case looksLikeClash(trimmed):
-		nodes, errs = ParseClashYAML([]byte(trimmed), source)
 	default:
 		decoded := b64Text(trimmed)
 		if decoded == "" {

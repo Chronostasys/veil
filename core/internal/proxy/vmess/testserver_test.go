@@ -264,7 +264,7 @@ func (s *fakeServer) serve(conn net.Conn) error {
 	case cmdTCP:
 		return echoStream(rd, wr)
 	case cmdUDP:
-		return s.echoPackets(rd, wr)
+		return s.echoPackets(fmt.Sprintf("%s:%d", hdr.Host, hdr.Port), rd, wr)
 	default:
 		return fmt.Errorf("unexpected command 0x%02x", hdr.Command)
 	}
@@ -454,8 +454,9 @@ func echoStream(r *serverChunkReader, w *serverChunkWriter) error {
 	}
 }
 
-// echoPackets echoes UDP datagrams, preserving the [len][addr][payload] framing.
-func (s *fakeServer) echoPackets(r *serverChunkReader, w *serverChunkWriter) error {
+// echoPackets echoes standard VMess cmdUDP datagrams (one raw UDP payload per
+// AEAD chunk; destination comes from the VMess request header).
+func (s *fakeServer) echoPackets(dest string, r *serverChunkReader, w *serverChunkWriter) error {
 	for {
 		chunk, err := r.next()
 		if err != nil {
@@ -464,26 +465,10 @@ func (s *fakeServer) echoPackets(r *serverChunkReader, w *serverChunkWriter) err
 			}
 			return err
 		}
-		if len(chunk) < 2 {
-			return fmt.Errorf("short datagram: %d bytes", len(chunk))
-		}
-		declared := int(binary.BigEndian.Uint16(chunk[:2]))
-		if declared != len(chunk)-2 {
-			return fmt.Errorf("datagram length %d does not match chunk payload %d", declared, len(chunk)-2)
-		}
-		body := chunk[2:]
-		host, port, used, err := readServerAddr(body)
-		if err != nil {
-			return err
-		}
 		s.mu.Lock()
-		s.datagramDsts = append(s.datagramDsts, fmt.Sprintf("%s:%d", host, port))
+		s.datagramDsts = append(s.datagramDsts, dest)
 		s.mu.Unlock()
-
-		// Echo the frame unchanged: the address is the source the client knows.
-		echoed := binary.BigEndian.AppendUint16(nil, uint16(used+(len(body)-used)))
-		echoed = append(echoed, body...)
-		if err := w.write(echoed); err != nil {
+		if err := w.write(chunk); err != nil {
 			return err
 		}
 	}

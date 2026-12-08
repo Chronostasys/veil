@@ -202,7 +202,7 @@ func buildForwardHeader(req *http.Request) []byte {
 	}
 
 	switch {
-	case req.ContentLength > 0:
+	case req.ContentLength > 0 || (req.ContentLength == 0 && req.Header.Get("Content-Length") != ""):
 		fmt.Fprintf(&b, "Content-Length: %d\r\n", req.ContentLength)
 	case len(req.TransferEncoding) > 0 && req.TransferEncoding[0] == "chunked":
 		b.WriteString("Transfer-Encoding: chunked\r\n")

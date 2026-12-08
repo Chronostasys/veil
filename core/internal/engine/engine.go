@@ -20,6 +20,7 @@ import (
 	"veil/internal/proxy/factory"
 	"veil/internal/rules"
 	"veil/internal/state"
+	"veil/internal/transport"
 )
 
 // ErrRejected is returned when a routing rule blocks a connection.
@@ -182,7 +183,8 @@ func (e *Engine) Start(ctx context.Context, tunFD int) error {
 		if err != nil {
 			e.log.Errorf("dns disabled: %v", err)
 		} else {
-			r.SetDial(e.dnsDial)
+			r.SetDetourDial(e.dnsDialDetour)
+			r.SetDirectMatcher(e.shouldBypassFakeIP)
 			e.resolver = r
 		}
 	}
@@ -223,18 +225,20 @@ func (e *Engine) Start(ctx context.Context, tunFD int) error {
 		e.log.Infof("tun up (fd %d, mtu %d)", tunFD, mtu)
 	}
 
-	// 6. Outbound self-check: prove the selected node can actually reach a
-	// domestic and a foreign endpoint, and say so in the log. Without this the
-	// user sees "connected" and a broken page with no explanation.
+	// 6. Outbound self-check: prove the selected proxy node can reach a foreign
+	// endpoint (and direct can reach domestic), without blocking Start.
 	if e.defaultOB != nil {
 		ob := e.defaultOB
+		ctx := e.ctx
 		go func() {
 			for _, probe := range []struct{ name, url string }{
-				{"domestic", "http://www.baidu.com/generate_204"},
 				{"foreign", "http://www.gstatic.com/generate_204"},
 				{"foreign-tls", "https://www.google.com/generate_204"},
 			} {
-				ms, perr := probeHTTP(e.ctx, ob, probe.url, 10*time.Second)
+				if ctx.Err() != nil {
+					return
+				}
+				ms, perr := probeHTTP(ctx, ob, probe.url, 10*time.Second)
 				if perr != nil {
 					e.log.Warnf("出站自检 %s 失败 (%s): %v", probe.name, ob.Tag(), perr)
 				} else {
@@ -297,6 +301,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 		_ = tun.Close()
 	}
 	e.stats.conns.CloseAll()
+	e.closeAllUDPSessions()
 	for _, g := range groups {
 		g.stop()
 	}
@@ -421,16 +426,18 @@ func (e *Engine) SetMode(mode string) error {
 	default:
 		return fmt.Errorf("unknown mode %q", mode)
 	}
-	e.mu.Lock()
-	e.cfg.Mode = mode
-	e.mu.Unlock()
+	e.mu.RLock()
+	rs := e.cfg.Rules
+	defTag := e.defaultTag
+	e.mu.RUnlock()
 	// Rebuild the matcher with the new mode; it is cheap and immutable, which
 	// keeps the hot path lock-free.
-	router, err := rules.New(e.cfg.Rules, mode, e.defaultTag)
+	router, err := rules.New(rs, mode, defTag)
 	if err != nil {
 		return err
 	}
 	e.mu.Lock()
+	e.cfg.Mode = mode
 	e.router = router
 	e.mu.Unlock()
 	return nil
@@ -438,12 +445,21 @@ func (e *Engine) SetMode(mode string) error {
 
 // SetDefault picks the outbound used in global mode and as fallback.
 func (e *Engine) SetDefault(tag string) error {
-	ob := e.resolveTag(tag)
+	e.mu.RLock()
+	ob := e.outbounds[tag]
+	rs := e.cfg.Rules
+	mode := e.cfg.Mode
+	e.mu.RUnlock()
 	if ob == nil {
 		return fmt.Errorf("outbound %q not found", tag)
 	}
+	router, err := rules.New(rs, mode, tag)
+	if err != nil {
+		return err
+	}
 	e.mu.Lock()
 	e.defaultOB, e.defaultTag = ob, tag
+	e.router = router
 	e.mu.Unlock()
 	return nil
 }
@@ -477,15 +493,33 @@ func (e *Engine) setLastErr(s string) {
 	e.lastErrMu.Unlock()
 }
 
-// dnsDial builds the dialer the resolver uses: proxy detours go through the
-// matching outbound, everything else is direct.
-func (e *Engine) dnsDial(ctx context.Context, network, address string) (net.Conn, error) {
+// shouldBypassFakeIP asks the active router whether host should skip Fake-IP
+// and return real domestic DNS addresses.
+func (e *Engine) shouldBypassFakeIP(host string) bool {
 	e.mu.RLock()
-	ob := e.defaultOB
+	router := e.router
+	e.mu.RUnlock()
+	if router == nil {
+		return false
+	}
+	return router.ShouldBypassFakeIP(host)
+}
+
+// dnsDialDetour routes DNS upstream connections according to DNSServer.Detour:
+// "" / "direct" goes directly over protected sockets; named tags (or "proxy")
+// dial through that outbound / default proxy.
+func (e *Engine) dnsDialDetour(ctx context.Context, detour, network, address string) (net.Conn, error) {
+	if detour == "" || strings.EqualFold(detour, "direct") {
+		return transport.NewDialer().DialContext(ctx, network, address)
+	}
+	e.mu.RLock()
+	ob := e.outbounds[detour]
+	if ob == nil {
+		ob = e.defaultOB
+	}
 	e.mu.RUnlock()
 	if ob == nil {
-		var d net.Dialer
-		return d.DialContext(ctx, network, address)
+		return transport.NewDialer().DialContext(ctx, network, address)
 	}
 	return ob.DialContext(ctx, network, address)
 }

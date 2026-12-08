@@ -36,10 +36,10 @@ const (
 	authPath   = "/auth"
 	statusAuth = 233
 
-	headerAuth       = "Hysteria-Auth"
-	headerCCRX       = "Hysteria-CC-RX"
-	headerPadding    = "Hysteria-Padding"
-	headerUDPEnabled = "Hysteria-UDP"
+	headerAuth       = "hysteria-auth"
+	headerCCRX       = "hysteria-cc-rx"
+	headerPadding    = "hysteria-padding"
+	headerUDPEnabled = "hysteria-udp"
 
 	frameTypeTCPRequest = 0x401
 
@@ -160,10 +160,11 @@ func readTCPResponse(r io.Reader) error {
 		return fmt.Errorf("hysteria2: read response padding: %w", err)
 	}
 	if status[0] != 0 {
-		if len(msg) == 0 {
-			return errors.New("hysteria2: server refused the connection")
+		m := string(msg)
+		if m == "" {
+			m = "rejected"
 		}
-		return fmt.Errorf("hysteria2: server refused the connection: %s", msg)
+		return &dialRefusedError{msg: m}
 	}
 	return nil
 }

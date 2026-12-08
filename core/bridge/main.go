@@ -1,14 +1,10 @@
-// Package main builds libveilcore.so, the native core of the Veil HarmonyOS
-// app. It is a C shared library, loaded through the NAPI shim and driven over
-// the control socket described in internal/ctl.
+// Package main builds libveilcore.so / libveilcore.a, the native core of the
+// Veil HarmonyOS app. It is driven over the control socket described in
+// internal/ctl.
 package main
 
 /*
 #include <stdlib.h>
-
-// Implemented in entry/src/main/cpp/napi_init.cpp (linked into the same
-// library); lets the core log reach hilog, which is readable from hdc.
-
 */
 import "C"
 
@@ -31,24 +27,30 @@ import (
 	"veil/internal/version"
 )
 
+const maxLogFileSize = 2 << 20 // 2 MiB rotation threshold
+
 var (
-	mu     sync.Mutex
-	sup    *supervisor.Supervisor
-	srv    *ctl.Server
-	log    *logx.Logger
-	result string // last returned C string, kept alive until the next call
+	mu       sync.Mutex
+	starting bool
+	sup      *supervisor.Supervisor
+	srv      *ctl.Server
+	log      *logx.Logger
+	logCh    chan string
 )
 
 // VeilStart boots the core: config is loaded/created at configPath, the control
-// socket is bound at socketPath. Returns a JSON envelope.
+// socket is bound at socketPath. Returns a malloc'd JSON string freed by NAPI.
 //
 //export VeilStart
 func VeilStart(configPath, socketPath *C.char) *C.char {
 	mu.Lock()
-	defer mu.Unlock()
-	if sup != nil {
+	if sup != nil || starting {
+		mu.Unlock()
 		return ret(map[string]any{"ok": true, "result": map[string]any{"version": version.Version, "already": true}})
 	}
+	starting = true
+	mu.Unlock()
+
 	cfgPath := C.GoString(configPath)
 	sockPath := C.GoString(socketPath)
 	if cfgPath == "" {
@@ -57,41 +59,38 @@ func VeilStart(configPath, socketPath *C.char) *C.char {
 	if sockPath == "" {
 		sockPath = filepath.Join(filepath.Dir(cfgPath), "veil.sock")
 	}
-	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		cfg := config.Default()
-		_ = config.Save(cfgPath, cfg)
-	}
-	// The first cgo call initialises the whole Go runtime, which can take
-	// seconds on device. Doing that inline blocks the ArkTS main thread long
-	// enough for the system to log THREAD_BLOCK_3S and reap the ability, so the
-	// heavy part runs on a Go goroutine and this call returns immediately.
-	// Callers wait for the control socket (the extension retries for 60s).
+
+	// Keep VeilStart completely non-blocking on the ArkTS main thread (no file
+	// I/O here; everything runs in the background goroutine).
 	go func() {
-		// Fewer GC cycles = fewer idle wakeups. The core allocates little in
-		// steady state (relay buffers are pooled), so a high GOGC is free.
+		defer func() {
+			mu.Lock()
+			starting = false
+			mu.Unlock()
+		}()
+
 		debug.SetGCPercent(400)
-		// The engine shares its process with the ArkTS main thread (the VPN
-		// extension host). Letting Go run on every core starves that thread and
-		// the system kills the process with THREAD_BLOCK_3S (observed on device
-		// ~1 minute after connect). Two Ps are plenty for a tunnel.
 		runtime.GOMAXPROCS(2)
+
+		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+			cfg := config.Default()
+			_ = config.Save(cfgPath, cfg)
+		}
+
 		level := logx.Info
 		if c, err := config.Load(cfgPath); err == nil {
 			level = logx.ParseLevel(c.LogLevel)
 		}
 		lg := logx.New(level, 1024)
-		// Mirror the engine log to stderr so HarmonyOS hilog carries it: without
-		// this the core is a black box on device ("import failed" with no reason).
-		// Mirror to a file next to the config: HarmonyOS discards app stderr, so
-		// a log file is the only way to read the core's own diagnosis.
+
 		logPath := filepath.Join(filepath.Dir(cfgPath), "veil.log")
-		var lf *os.File
-		if f, ferr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
-			lf = f
-		}
+		ch := make(chan string, 256)
+		go logWriterLoop(logPath, ch)
+
 		s, err := supervisor.New(cfgPath, lg)
 		if err != nil {
 			lg.Errorf("load config: %v", err)
+			close(ch)
 			return
 		}
 		server := ctl.NewServer(s, sockPath, lg)
@@ -100,20 +99,19 @@ func VeilStart(configPath, socketPath *C.char) *C.char {
 		transport.SetProtector(func(fd uintptr) error { return server.Protect(fd) })
 
 		mu.Lock()
-		sup, srv, log = s, server, lg
+		sup, srv, log, logCh = s, server, lg, ch
 		mu.Unlock()
 
+		// Non-blocking async sink: never call fsync() inline and never contend
+		// with Protect(fd) on the host Unix socket.
 		lg.SetSink(func(e logx.Entry) {
 			line := fmt.Sprintf("%s %-5s %s", time.UnixMilli(e.Time).Format("15:04:05.000"), e.Level, e.Msg)
-			// Three sinks on purpose: the file survives restarts, hilog is what
-			// an outside observer (hdc) can read, and the socket copy feeds the
-			// in-app log view.
-			if lf != nil {
-				fmt.Fprintln(lf, line)
-				_ = lf.Sync()
-			}
 			hilogWrite(e.Level, line)
-			server.BroadcastLog(line)
+			select {
+			case ch <- line:
+			default:
+				// Drop on extreme log burst rather than stalling the data path.
+			}
 		})
 
 		lg.Infof("build=%s starting (config %s)", version.Build, cfgPath)
@@ -129,6 +127,45 @@ func VeilStart(configPath, socketPath *C.char) *C.char {
 		"config":   cfgPath,
 		"starting": true,
 	}})
+}
+
+// logWriterLoop appends log lines asynchronously without per-line fsync and
+// rotates veil.log once it exceeds maxLogFileSize.
+func logWriterLoop(logPath string, ch <-chan string) {
+	openLog := func() (*os.File, int64) {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return nil, 0
+		}
+		var sz int64
+		if st, err := f.Stat(); err == nil {
+			sz = st.Size()
+		}
+		return f, sz
+	}
+
+	lf, size := openLog()
+	defer func() {
+		if lf != nil {
+			_ = lf.Close()
+		}
+	}()
+
+	for line := range ch {
+		if lf == nil {
+			continue
+		}
+		if size > maxLogFileSize {
+			_ = lf.Close()
+			_ = os.Rename(logPath, logPath+".old")
+			lf, size = openLog()
+			if lf == nil {
+				continue
+			}
+		}
+		n, _ := fmt.Fprintln(lf, line)
+		size += int64(n)
+	}
 }
 
 // VeilCall executes one RPC in-process (used by tools and tests; the app uses
@@ -158,8 +195,9 @@ func VeilCall(method, params *C.char) *C.char {
 //export VeilShutdown
 func VeilShutdown() *C.char {
 	mu.Lock()
-	s, server := sup, srv
-	sup, srv = nil, nil
+	s, server, ch := sup, srv, logCh
+	sup, srv, logCh = nil, nil, nil
+	starting = false
 	mu.Unlock()
 	if s != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -168,6 +206,9 @@ func VeilShutdown() *C.char {
 	}
 	if server != nil {
 		_ = server.Close()
+	}
+	if ch != nil {
+		close(ch)
 	}
 	return ret(map[string]any{"ok": true})
 }
@@ -189,15 +230,14 @@ func waitReady(timeout time.Duration) (*supervisor.Supervisor, *logx.Logger) {
 	}
 }
 
+// ret returns a freshly C.malloc'd JSON string; the NAPI shim (TakeReply)
+// copies it into std::string and immediately calls free().
 func ret(v any) *C.char {
 	b, err := json.Marshal(v)
 	if err != nil {
 		b = []byte(`{"ok":false,"error":"encode"}`)
 	}
-	// Keep the buffer alive until the next call: the NAPI shim copies it
-	// immediately, and avoiding C.malloc keeps cgo simple.
-	result = string(b)
-	return C.CString(result)
+	return C.CString(string(b))
 }
 
 func errJSON(err error) *C.char {

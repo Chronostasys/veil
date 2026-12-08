@@ -356,11 +356,15 @@ func (c *wsConn) writeFrame(op byte, payload []byte) error {
 	return err
 }
 
-// Close implements net.Conn. It sends a best-effort close frame then closes the
-// underlying stream.
+// Close implements net.Conn. It sends a bounded best-effort close frame then
+// closes the underlying stream without blocking behind a stalled writer.
 func (c *wsConn) Close() error {
 	c.closeOnce.Do(func() {
-		_ = c.writeFrame(wsOpClose, nil)
+		_ = c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if c.wmu.TryLock() {
+			c.wmu.Unlock()
+			_ = c.writeFrame(wsOpClose, nil)
+		}
 		c.closeErr = c.conn.Close()
 	})
 	return c.closeErr
@@ -390,75 +394,52 @@ type wsEarlyConn struct {
 	rmu sync.Mutex
 }
 
-func (c *wsEarlyConn) ensure() (net.Conn, error) { return c.ensureWith(nil) }
-
-func (c *wsEarlyConn) ensureWith(early []byte) (net.Conn, error) {
+// ensureWith dials once if not already dialed. It returns (conn, usedEarly, err)
+// where usedEarly reports whether `early` was actually embedded in the upgrade
+// handshake (so a concurrent Read dialing without early data can never cause
+// Write to silently discard the first payload).
+func (c *wsEarlyConn) ensureWith(early []byte) (net.Conn, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn != nil {
-		return c.conn, nil
+		return c.conn, false, nil
 	}
 	if c.err != nil {
-		return nil, c.err
+		return nil, false, c.err
 	}
 	if c.closed {
-		return nil, io.ErrClosedPipe
+		return nil, false, io.ErrClosedPipe
 	}
 	conn, err := c.dialer.dial(c.ctx, early)
 	if err != nil {
 		c.err = err
 		close(c.dialed)
-		return nil, err
+		return nil, false, err
 	}
 	c.conn = conn
 	close(c.dialed)
-	return conn, nil
+	return conn, len(early) > 0, nil
 }
 
 func (c *wsEarlyConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	dialed := c.conn != nil
-	c.mu.Unlock()
-	if !dialed {
-		early := p
-		if len(early) > c.maxEarly {
-			early = nil
-		}
-		if _, err := c.ensureWith(early); err != nil {
-			return 0, err
-		}
-		if early != nil {
-			// The bytes travelled inside the upgrade request.
-			return len(early), nil
-		}
+	var early []byte
+	if len(p) <= c.maxEarly {
+		early = p
 	}
-	conn, err := c.ensure()
+	conn, usedEarly, err := c.ensureWith(early)
 	if err != nil {
 		return 0, err
+	}
+	if usedEarly {
+		return len(early), nil
 	}
 	return conn.Write(p)
 }
 
 func (c *wsEarlyConn) Read(p []byte) (int, error) {
-	c.mu.Lock()
-	ready := c.conn != nil
-	c.mu.Unlock()
-	if !ready {
-		// A read before the first write must still work: dial without early data.
-		if _, err := c.ensure(); err != nil {
-			return 0, err
-		}
-		select {
-		case <-c.dialed:
-		case <-c.ctx.Done():
-			return 0, c.ctx.Err()
-		}
-	}
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-	if conn == nil {
-		return 0, io.ErrClosedPipe
+	conn, _, err := c.ensureWith(nil)
+	if err != nil {
+		return 0, err
 	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
@@ -466,6 +447,9 @@ func (c *wsEarlyConn) Read(p []byte) (int, error) {
 }
 
 func (c *wsEarlyConn) Close() error {
+	// Cancel first so any in-progress ensureWith dial unblocks immediately
+	// instead of deadlocking c.mu.Lock().
+	c.cancel()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -474,7 +458,6 @@ func (c *wsEarlyConn) Close() error {
 	c.closed = true
 	conn := c.conn
 	c.mu.Unlock()
-	c.cancel()
 	if conn != nil {
 		return conn.Close()
 	}

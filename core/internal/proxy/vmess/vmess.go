@@ -148,8 +148,13 @@ func (c *Client) DialPacket(ctx context.Context, address string) (outbound.Packe
 		conn.Close()
 		return nil, err
 	}
+	var remote netip.AddrPort
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		remote = netip.AddrPortFrom(ip.Unmap(), port)
+	}
 	return &packetConn{
 		conn:   conn,
+		remote: remote,
 		writer: newChunkWriter(conn, sess.requestCipher),
 		reader: &responseReader{
 			r:          conn,

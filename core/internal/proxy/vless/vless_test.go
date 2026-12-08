@@ -934,7 +934,7 @@ func TestEndToEndUDP(t *testing.T) {
 	}
 
 	payload := []byte("dns query")
-	dst := netip.MustParseAddrPort("9.9.9.9:53")
+	dst := netip.MustParseAddrPort("8.8.8.8:53")
 	if n, err := pc.WriteTo(payload, dst); err != nil || n != len(payload) {
 		t.Fatalf("WriteTo = %d, %v", n, err)
 	}

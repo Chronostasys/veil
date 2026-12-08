@@ -269,9 +269,10 @@ func TestDialPacketUDPRoundTrip(t *testing.T) {
 	}
 	defer pc.Close()
 
+	expectedSrc := netip.MustParseAddrPort("8.8.8.8:53")
 	targets := []netip.AddrPort{
-		netip.MustParseAddrPort("1.1.1.1:53"),
-		netip.MustParseAddrPort("9.9.9.9:5353"),
+		expectedSrc,
+		expectedSrc,
 	}
 	for i, target := range targets {
 		if err := pc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -305,7 +306,7 @@ func TestDialPacketUDPRoundTrip(t *testing.T) {
 		t.Fatalf("server saw %+v", r)
 	}
 	dsts := srv.DatagramDestinations()
-	if len(dsts) != 2 || dsts[0] != "1.1.1.1:53" || dsts[1] != "9.9.9.9:5353" {
+	if len(dsts) != 2 || dsts[0] != "8.8.8.8:53" || dsts[1] != "8.8.8.8:53" {
 		t.Fatalf("server saw datagrams to %v", dsts)
 	}
 }

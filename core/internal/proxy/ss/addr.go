@@ -1,11 +1,14 @@
 package ss
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
+
+	"veil/internal/transport"
 )
 
 // SOCKS5 address types, as used by Shadowsocks for the request header and by
@@ -95,12 +98,12 @@ func parseAddr(b []byte) (netip.AddrPort, int, error) {
 		port := binary.BigEndian.Uint16(b[2+n : 2+n+2])
 		addr, err := netip.ParseAddr(host)
 		if err != nil {
-			// Fall back to resolving; netip.AddrPort cannot carry a name.
-			ips, lerr := net.LookupIP(host)
+			// Fall back to resolving via protected direct resolver.
+			ips, lerr := transport.LookupNetIP(context.Background(), "ip", host)
 			if lerr != nil || len(ips) == 0 {
 				return netip.AddrPort{}, 0, fmt.Errorf("ss: cannot resolve %q from peer", host)
 			}
-			addr, _ = netip.AddrFromSlice(ips[0])
+			addr = ips[0].Unmap()
 		}
 		return netip.AddrPortFrom(addr, port), 2 + n + 2, nil
 	default:

@@ -34,20 +34,24 @@ func GRPC(base Dialer, cfg *config.Transport) (Dialer, error) {
 	if cfg != nil {
 		c = *cfg
 	}
-	// Xray's newer config format packs the stream name into the path
-	// ("/service|multi/Tun"); only the last segment names the Tun method.
-	service := c.ServiceName
-	if strings.HasPrefix(service, "/") {
-		parts := strings.Split(strings.TrimPrefix(service, "/"), "/")
-		last := parts[len(parts)-1]
-		if i := strings.Index(last, "|"); i >= 0 {
-			last = last[:i]
-		}
-		service = last
+	// Strip Xray "|multi" mode suffix while preserving any CDN/Nginx path
+	// prefix (e.g. "/prefix/GunService|multi" -> "/prefix/GunService/Tun").
+	service := strings.TrimSpace(c.ServiceName)
+	if i := strings.Index(service, "|"); i >= 0 {
+		service = service[:i]
 	}
+	service = strings.Trim(service, "/")
 	path := "/Tun"
-	if s := strings.Trim(service, "/"); s != "" {
-		path = "/" + url.PathEscape(s) + "/Tun"
+	if service != "" {
+		segs := strings.Split(service, "/")
+		for i, seg := range segs {
+			segs[i] = url.PathEscape(seg)
+		}
+		if strings.EqualFold(segs[len(segs)-1], "Tun") {
+			path = "/" + strings.Join(segs, "/")
+		} else {
+			path = "/" + strings.Join(segs, "/") + "/Tun"
+		}
 	}
 	authority := c.Host
 	if authority == "" {
@@ -86,7 +90,7 @@ func (d *grpcDialer) Dial(ctx context.Context) (net.Conn, error) {
 
 	// The HTTP/2 stream owns the socket from here on; a failed handshake must
 	// close it so no goroutine is left reading a dead stream.
-	stream, err := dialH2Stream(raw, http.MethodPost, d.authority, d.path, header)
+	stream, err := dialH2Stream(ctx, raw, http.MethodPost, d.authority, d.path, header)
 	if err != nil {
 		raw.Close()
 		return nil, fmt.Errorf("transport: grpc %s%s: %w", d.authority, d.path, err)

@@ -36,6 +36,7 @@ type clashProxy struct {
 	ALPN           []string          `yaml:"alpn"`
 	UDP            *bool             `yaml:"udp"`
 	WSOpts         *clashWSOpts      `yaml:"ws-opts"`
+	H2Opts         *clashH2Opts      `yaml:"h2-opts"`
 	GRPCOpts       *clashGRPCOpts    `yaml:"grpc-opts"`
 	RealityOpts    *clashRealityOpts `yaml:"reality-opts"`
 }
@@ -43,6 +44,11 @@ type clashProxy struct {
 type clashWSOpts struct {
 	Path    string            `yaml:"path"`
 	Headers map[string]string `yaml:"headers"`
+}
+
+type clashH2Opts struct {
+	Path string   `yaml:"path"`
+	Host []string `yaml:"host"`
 }
 
 type clashGRPCOpts struct {
@@ -178,7 +184,12 @@ func (p clashProxy) node() (config.Node, error) {
 	case "h2":
 		tr := ensureTransport(&n, "h2")
 		tr.Type = "h2"
-		if p.WSOpts != nil {
+		if p.H2Opts != nil {
+			tr.Path = p.H2Opts.Path
+			if len(p.H2Opts.Host) > 0 {
+				tr.Host = p.H2Opts.Host[0]
+			}
+		} else if p.WSOpts != nil {
 			tr.Path = p.WSOpts.Path
 		}
 	}

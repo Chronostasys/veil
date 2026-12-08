@@ -31,7 +31,13 @@ import (
 	"veil/internal/logx"
 )
 
-const nicID = 1
+const (
+	nicID = 1
+	// 2 MiB TCP receive window lets high-RTT cross-border flows saturate mobile
+	// bandwidth instead of stalling at ~300 KB/s under a 64 KiB window.
+	tcpReceiveWindow = 2 * 1024 * 1024
+	tcpMaxInFlight   = 2048
+)
 
 // Handler receives terminated flows. The engine implements it.
 type Handler interface {
@@ -39,13 +45,21 @@ type Handler interface {
 	HandleUDP(ctx context.Context, payload []byte, target, source string) ([]byte, error)
 }
 
+// UDPStreamHandler is an optional extension of Handler for full-duplex
+// bidirectional UDP forwarding (QUIC/HTTP3, WebRTC, concurrent DNS).
+type UDPStreamHandler interface {
+	HandleUDPConn(ctx context.Context, conn net.Conn, target, source string) error
+}
+
 // Stack is a running userspace network stack bound to a tun device.
 type Stack struct {
-	f   *os.File
-	ep  *channel.Endpoint
-	s   *stack.Stack
-	log *logx.Logger
-	h   Handler
+	f     *os.File
+	wakeR *os.File // read end of wakeup pipe to interrupt unix.Poll cleanly
+	wakeW *os.File // closed in Close() to immediately wake both pump loops
+	ep    *channel.Endpoint
+	s     *stack.Stack
+	log   *logx.Logger
+	h     Handler
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -53,21 +67,38 @@ type Stack struct {
 	once   sync.Once
 }
 
-// Start wires a packet stack to fd.
+// Start wires a packet stack to fd. It duplicates fd so Go owns and closes its
+// own descriptor independently of the platform VpnConnection (preventing
+// double-close races on reused fd numbers).
 func Start(fd, mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	if fd < 0 {
 		return nil, errors.New("invalid tun fd")
 	}
-	f := os.NewFile(uintptr(fd), "veil-tun")
+	dupFD, err := unix.Dup(fd)
+	if err != nil {
+		return nil, fmt.Errorf("dup tun fd %d: %w", fd, err)
+	}
+	_ = unix.SetNonblock(dupFD, true)
+	f := os.NewFile(uintptr(dupFD), "veil-tun")
 	if f == nil {
+		_ = unix.Close(dupFD)
 		return nil, errors.New("cannot wrap tun fd")
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("wakeup pipe: %w", err)
 	}
 	st, err := newStack(mtu, h, log)
 	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
 		_ = f.Close()
 		return nil, err
 	}
 	st.f = f
+	st.wakeR = wakeR
+	st.wakeW = wakeW
 	st.startPump()
 	return st, nil
 }
@@ -79,7 +110,7 @@ func NewChannel(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 
 func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	if mtu <= 0 {
-		mtu = 1400
+		mtu = 1280
 	}
 	if mtu > 65535 {
 		mtu = 65535
@@ -87,19 +118,25 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	if log == nil {
 		log = logx.New(logx.Info, 128)
 	}
-	ep := channel.New(1024, uint32(mtu), "")
+	ep := channel.New(2048, uint32(mtu), "")
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 		HandleLocal:        false,
 	})
+	// Enable SACK and dynamic receive-buffer moderation for high-RTT throughput.
+	sack := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	mod := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &mod)
+
 	if err := s.CreateNIC(nicID, ep); err != nil {
 		return nil, fmt.Errorf("create nic: %v", err)
 	}
 	// The tun has no meaningful assigned address: accept every destination and
 	// let routing rules decide where it goes.
-	s.SetPromiscuousMode(nicID, true)
-	s.SetSpoofing(nicID, true)
+	_ = s.SetPromiscuousMode(nicID, true)
+	_ = s.SetSpoofing(nicID, true)
 	s.SetRouteTable([]tcpip.Route{
 		{Destination: header.IPv4EmptySubnet, NIC: nicID},
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
@@ -108,7 +145,7 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	st := &Stack{f: nil, ep: ep, s: s, log: log, h: h, ctx: ctx, cancel: cancel}
 
-	tcpFwd := tcp.NewForwarder(s, 65535, 2048, func(r *tcp.ForwarderRequest) {
+	tcpFwd := tcp.NewForwarder(s, tcpReceiveWindow, tcpMaxInFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		target := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
 		source := net.JoinHostPort(id.RemoteAddress.String(), strconv.Itoa(int(id.RemotePort)))
@@ -119,6 +156,7 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 			return
 		}
 		r.Complete(false)
+		ep.SocketOptions().SetKeepAlive(true)
 		conn := gonet.NewTCPConn(&wq, ep)
 		st.wg.Add(1)
 		go func() {
@@ -131,6 +169,7 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
+	udpStream, hasUDPStream := h.(UDPStreamHandler)
 	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
 		id := r.ID()
 		target := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
@@ -145,6 +184,12 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 		go func() {
 			defer st.wg.Done()
 			defer conn.Close()
+			if hasUDPStream {
+				if err := udpStream.HandleUDPConn(ctx, conn, target, source); err != nil {
+					log.Debugf("tun udp %s <- %s: %v", target, source, err)
+				}
+				return
+			}
 			st.serveUDP(conn, target, source)
 		}()
 	})
@@ -153,7 +198,7 @@ func newStack(mtu int, h Handler, log *logx.Logger) (*Stack, error) {
 	return st, nil
 }
 
-// serveUDP relays datagrams for one flow until it goes idle.
+// serveUDP relays datagrams for handlers that do not implement UDPStreamHandler.
 func (st *Stack) serveUDP(conn *gonet.UDPConn, target, source string) {
 	buf := make([]byte, 65535)
 	for {
@@ -183,27 +228,49 @@ func (st *Stack) serveUDP(conn *gonet.UDPConn, target, source string) {
 	}
 }
 
+// pollWait blocks with zero CPU wakeups until either fd is ready for events or
+// wakeFD signals shutdown. Returns false when shutdown or fatal fd error occurs.
+func pollWait(fd, wakeFD int, events int16) bool {
+	pfd := []unix.PollFd{
+		{Fd: int32(fd), Events: events},
+		{Fd: int32(wakeFD), Events: unix.POLLIN},
+	}
+	for {
+		_, err := unix.Poll(pfd, -1)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if pfd[1].Revents != 0 {
+			return false
+		}
+		if pfd[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return false
+		}
+		if pfd[0].Revents&events != 0 {
+			return true
+		}
+	}
+}
+
 // startPump moves packets between the tun fd and the endpoint.
-//
-// The tun fd is non-blocking: a plain os.File.Read returns EAGAIN immediately
-// after the first packet (or before any), and a read loop that treats that as
-// EOF dies silently — which is exactly the "VPN is up but every counter stays
-// zero" failure. So we poll the descriptor and retry.
 func (st *Stack) startPump() {
+	fd := int(st.f.Fd())
+	wakeFD := int(st.wakeR.Fd())
+
 	st.wg.Add(1)
 	go func() {
 		defer st.wg.Done()
-		fd := int(st.f.Fd())
 		buf := make([]byte, 65535)
 		for {
+			if st.ctx.Err() != nil {
+				return
+			}
 			n, err := unix.Read(fd, buf)
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-				// Block until a packet arrives (timeout -1): an idle tunnel must
-				// not wake the CPU at all. Close() closes the fd, which makes
-				// Poll return an error and stops the loop.
-				pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-				if _, perr := unix.Poll(pfd, -1); perr != nil && perr != unix.EINTR {
-					st.log.Debugf("tun poll stopped: %v", perr)
+				if !pollWait(fd, wakeFD, unix.POLLIN) {
 					return
 				}
 				continue
@@ -239,7 +306,6 @@ func (st *Stack) startPump() {
 	st.wg.Add(1)
 	go func() {
 		defer st.wg.Done()
-		fd := int(st.f.Fd())
 		for {
 			pkt := st.ep.ReadContext(st.ctx)
 			if pkt == nil {
@@ -247,13 +313,11 @@ func (st *Stack) startPump() {
 			}
 			view := pkt.ToView()
 			data := view.AsSlice()
-			// Write may be partial or EAGAIN; both are retried.
 			off := 0
 			for off < len(data) {
 				n, err := unix.Write(fd, data[off:])
 				if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-					pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
-					if _, perr := unix.Poll(pfd, -1); perr != nil && perr != unix.EINTR {
+					if !pollWait(fd, wakeFD, unix.POLLOUT) {
 						view.Release()
 						pkt.DecRef()
 						return
@@ -279,16 +343,17 @@ func (st *Stack) startPump() {
 // Endpoint exposes the in-memory endpoint for tests.
 func (st *Stack) Endpoint() *channel.Endpoint { return st.ep }
 
-// Close tears the stack down. It is idempotent.
+// Close tears the stack down. It is idempotent and wakes blocked poll loops
+// immediately via the wakeup pipe.
 func (st *Stack) Close() error {
 	st.once.Do(func() {
 		st.cancel()
-		if st.f != nil {
-			_ = st.f.Close()
-		} else {
-			// Tests drive the endpoint directly; unblock ReadContext.
-			st.ep.Close()
+		// Close write end of wakeup pipe first so any blocked unix.Poll wakes
+		// instantaneously without closing the tun fd underneath it.
+		if st.wakeW != nil {
+			_ = st.wakeW.Close()
 		}
+		st.ep.Close()
 		st.s.Destroy()
 	})
 	done := make(chan struct{})
@@ -296,7 +361,19 @@ func (st *Stack) Close() error {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
+		if st.f != nil {
+			_ = st.f.Close()
+		}
+		if st.wakeR != nil {
+			_ = st.wakeR.Close()
+		}
 		return errors.New("netstack shutdown timed out")
+	}
+	if st.f != nil {
+		_ = st.f.Close()
+	}
+	if st.wakeR != nil {
+		_ = st.wakeR.Close()
 	}
 	return nil
 }

@@ -44,7 +44,15 @@ func NewMixed(addr string, h Handler, log *logx.Logger) (*Mixed, error) {
 func (m *Mixed) Serve() error { return m.listenerBase.Serve(m.serveConn) }
 
 // Close implements Server.
-func (m *Mixed) Close() error { return m.listenerBase.Close() }
+func (m *Mixed) Close() error {
+	if m.socks != nil && m.socks.cancel != nil {
+		m.socks.cancel()
+	}
+	if m.http != nil && m.http.cancel != nil {
+		m.http.cancel()
+	}
+	return m.listenerBase.Close()
+}
 
 // Name implements Server. It is explicit because both sub-handlers carry a
 // Name, which would otherwise make the selector ambiguous.

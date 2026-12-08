@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"veil/internal/config"
+	"veil/internal/logx"
 	"veil/internal/rpc"
 	"veil/internal/share"
 	"veil/internal/state"
+	"veil/internal/transport"
 	"veil/internal/version"
 )
 
@@ -23,9 +26,11 @@ func (s *Supervisor) Call(ctx context.Context, method string, params json.RawMes
 	case rpc.MethodStart:
 		var p rpc.StartParams
 		_ = decode(params, &p)
-		return s.Status(), s.Start(ctx, p.TunFD)
+		err := s.Start(ctx, p.TunFD)
+		return s.Status(), err
 	case rpc.MethodStop:
-		return s.Status(), s.Stop(ctx)
+		err := s.Stop(ctx)
+		return s.Status(), err
 	case rpc.MethodStatus:
 		return s.Status(), nil
 	case rpc.MethodVersion:
@@ -63,24 +68,31 @@ func (s *Supervisor) Call(ctx context.Context, method string, params json.RawMes
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
+		switch p.Mode {
+		case config.ModeRule, config.ModeGlobal, config.ModeDirect:
+		default:
+			return nil, fmt.Errorf("unknown mode %q", p.Mode)
+		}
 		s.mu.Lock()
-		if s.eng != nil {
-			s.mu.Unlock()
-			if err := s.eng.SetMode(p.Mode); err != nil {
+		eng := s.eng
+		s.mu.Unlock()
+		if eng != nil {
+			if err := eng.SetMode(p.Mode); err != nil {
 				return nil, err
 			}
-			s.mu.Lock()
 		}
+		s.mu.Lock()
 		s.cfg.Mode = p.Mode
-		cfg := s.cfg
+		cfg := cloneConfig(s.cfg)
 		s.mu.Unlock()
-		return s.Status(), s.persist(cfg)
+		err := s.persist(cfg)
+		return s.Status(), err
 	case rpc.MethodSubAdd:
 		var p rpc.SubParams
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
-		return s.addSubscription(p)
+		return s.addSubscription(ctx, p)
 	case rpc.MethodSubUpdate:
 		var p rpc.SubUpdateParams
 		if err := decode(params, &p); err != nil {
@@ -122,13 +134,25 @@ func (s *Supervisor) Call(ctx context.Context, method string, params json.RawMes
 		if p.Limit <= 0 {
 			p.Limit = 200
 		}
-		entries := s.log.Snapshot(p.AfterID, p.Limit)
-		out := rpc.LogsResult{Lines: make([]rpc.LogLine, 0, len(entries))}
+		minLvl := parseLogFilter(p.Level)
+		// Fetch full window when filtering so rare warn/error lines aren't missed.
+		fetchLimit := p.Limit
+		if minLvl > logx.Debug {
+			fetchLimit = 1024
+		}
+		entries := s.log.Snapshot(p.AfterID, fetchLimit)
+		out := rpc.LogsResult{Lines: make([]rpc.LogLine, 0, min(len(entries), p.Limit))}
 		for _, e := range entries {
-			out.Lines = append(out.Lines, rpc.LogLine{ID: e.ID, Time: e.Time, Level: e.Level, Msg: e.Msg})
 			if e.ID > out.Last {
 				out.Last = e.ID
 			}
+			if logx.ParseLevel(e.Level) < minLvl {
+				continue
+			}
+			out.Lines = append(out.Lines, rpc.LogLine{ID: e.ID, Time: e.Time, Level: e.Level, Msg: e.Msg})
+		}
+		if len(out.Lines) > p.Limit {
+			out.Lines = out.Lines[len(out.Lines)-p.Limit:]
 		}
 		return out, nil
 	case rpc.MethodConfig:
@@ -184,6 +208,21 @@ func (s *Supervisor) Call(ctx context.Context, method string, params json.RawMes
 	}
 }
 
+func parseLogFilter(lvl string) logx.Level {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
+	case "", "all", "debug":
+		return logx.Debug
+	case "info":
+		return logx.Info
+	case "warn", "warning":
+		return logx.Warn
+	case "error", "err":
+		return logx.Error
+	default:
+		return logx.Debug
+	}
+}
+
 var errNotRunning = fmt.Errorf("core is not running")
 
 func decode(raw json.RawMessage, v any) error {
@@ -191,6 +230,18 @@ func decode(raw json.RawMessage, v any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, v)
+}
+
+func cloneConfig(c config.Config) config.Config {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return c
+	}
+	var out config.Config
+	if err := json.Unmarshal(b, &out); err != nil {
+		return c
+	}
+	return out
 }
 
 // Conns returns live connections.
@@ -215,33 +266,47 @@ func (s *Supervisor) Groups() []state.GroupStatus {
 			return g
 		}
 	}
-	// Engine stopped: report the configured nodes with unknown latency so the UI
-	// can still browse and edit them.
-	out := make([]state.GroupStatus, 0, len(cfg.Nodes)+len(cfg.Groups))
+	// Engine stopped: report configured nodes with remark and non-nil slices.
+	nodeMap := make(map[string]config.Node, len(cfg.Nodes))
+	for _, n := range cfg.Nodes {
+		nodeMap[n.Tag] = n
+	}
+	out := make([]state.GroupStatus, 0, len(cfg.Groups)+1)
 	if len(cfg.Groups) > 0 {
 		for _, g := range cfg.Groups {
-			gs := state.GroupStatus{Tag: g.Tag, Type: g.Type, Now: g.Selected}
+			gs := state.GroupStatus{
+				Tag:     g.Tag,
+				Type:    g.Type,
+				Now:     g.Selected,
+				Members: make([]state.NodeStatus, 0, len(g.Members)),
+			}
 			for _, m := range g.Members {
-				gs.Members = append(gs.Members, state.NodeStatus{Tag: m, Type: nodeType(cfg, m), DelayMS: -1})
+				ns := state.NodeStatus{Tag: m, DelayMS: -1}
+				if n, ok := nodeMap[m]; ok {
+					ns.Type = n.Type
+					ns.Remark = n.Remark
+				}
+				gs.Members = append(gs.Members, ns)
+			}
+			if gs.Now == "" && len(gs.Members) > 0 {
+				gs.Now = gs.Members[0].Tag
 			}
 			out = append(out, gs)
 		}
 		return out
 	}
-	gs := state.GroupStatus{Tag: "proxy", Type: "select"}
+	gs := state.GroupStatus{
+		Tag:     "proxy",
+		Type:    "select",
+		Members: make([]state.NodeStatus, 0, len(cfg.Nodes)),
+	}
 	for _, n := range cfg.Nodes {
 		gs.Members = append(gs.Members, state.NodeStatus{Tag: n.Tag, Type: n.Type, Remark: n.Remark, DelayMS: -1})
 	}
-	return append(out, gs)
-}
-
-func nodeType(cfg config.Config, tag string) string {
-	for _, n := range cfg.Nodes {
-		if n.Tag == tag {
-			return n.Type
-		}
+	if len(gs.Members) > 0 {
+		gs.Now = gs.Members[0].Tag
 	}
-	return ""
+	return append(out, gs)
 }
 
 // nodeStatuses flattens groups into nodes.
@@ -260,7 +325,8 @@ func (s *Supervisor) nodeStatuses() []state.NodeStatus {
 	return out
 }
 
-// Select pins a group member.
+// Select pins a group member (and materializes the implicit "proxy" group when
+// none is persisted yet so the choice survives restarts).
 func (s *Supervisor) Select(p rpc.SelectParams) (any, error) {
 	s.mu.Lock()
 	eng := s.eng
@@ -271,12 +337,27 @@ func (s *Supervisor) Select(p rpc.SelectParams) (any, error) {
 		}
 	}
 	s.mu.Lock()
+	foundGroup := false
 	for i := range s.cfg.Groups {
 		if s.cfg.Groups[i].Tag == p.Group {
 			s.cfg.Groups[i].Selected = p.Tag
+			foundGroup = true
 		}
 	}
-	cfg := s.cfg
+	if !foundGroup && len(s.cfg.Groups) == 0 && p.Group == "proxy" && len(s.cfg.Nodes) > 0 {
+		members := make([]string, 0, len(s.cfg.Nodes))
+		for _, n := range s.cfg.Nodes {
+			members = append(members, n.Tag)
+		}
+		s.cfg.Groups = []config.Group{{
+			Tag:      "proxy",
+			Type:     "select",
+			Members:  members,
+			Selected: p.Tag,
+			URL:      "http://cp.cloudflare.com/generate_204",
+		}}
+	}
+	cfg := cloneConfig(s.cfg)
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return nil, err
@@ -323,17 +404,16 @@ func (s *Supervisor) Import(p rpc.ImportParams) (rpc.ImportResult, error) {
 	res := rpc.ImportResult{}
 	var nodes []config.Node
 	var errs []error
+	source := p.Source
+	if source == "" {
+		source = p.Name
+	}
 	text := strings.TrimSpace(p.Text)
 	if text != "" {
-		nodes, errs = share.ParseText(text)
-		if len(nodes) == 0 {
-			if n2, e2 := share.ParseClashYAML([]byte(text), p.Source); len(n2) > 0 {
-				nodes, errs = n2, e2
-			}
-		}
+		nodes, errs = share.ParseSubscription([]byte(text), source)
 	}
 	for _, url := range p.URLs {
-		n, err := s.fetchSubscription(url, p.Source)
+		n, err := s.fetchSubscription(context.Background(), url, source)
 		if err != nil {
 			res.Failed++
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", url, err))
@@ -352,23 +432,16 @@ func (s *Supervisor) Import(p rpc.ImportParams) (rpc.ImportResult, error) {
 	if len(nodes) == 0 {
 		return res, fmt.Errorf("no nodes found in input")
 	}
-	source := p.Source
-	if source == "" {
-		source = p.Name
-	}
 	for i := range nodes {
 		if nodes[i].Source == "" {
 			nodes[i].Source = source
 		}
 	}
-	added, updated := s.mergeNodes(nodes)
+	added, updated, cfg := s.mergeNodes(nodes)
 	res.Added, res.Updated = added, updated
-	s.mu.Lock()
 	for _, n := range nodes {
 		res.Tags = append(res.Tags, n.Tag)
 	}
-	cfg := s.cfg
-	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return res, err
 	}
@@ -380,7 +453,7 @@ func (s *Supervisor) Import(p rpc.ImportParams) (rpc.ImportResult, error) {
 }
 
 // mergeNodes inserts or replaces nodes by tag and ensures a default group.
-func (s *Supervisor) mergeNodes(nodes []config.Node) (added, updated int) {
+func (s *Supervisor) mergeNodes(nodes []config.Node) (added, updated int, snapshot config.Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx := make(map[string]int, len(s.cfg.Nodes))
@@ -397,8 +470,6 @@ func (s *Supervisor) mergeNodes(nodes []config.Node) (added, updated int) {
 		s.cfg.Nodes = append(s.cfg.Nodes, n)
 		added++
 	}
-	// Keep exactly one "proxy" select group containing every node, unless the
-	// user already defined groups explicitly.
 	if len(s.cfg.Groups) == 0 {
 		tags := make([]string, 0, len(s.cfg.Nodes))
 		for _, n := range s.cfg.Nodes {
@@ -419,7 +490,7 @@ func (s *Supervisor) mergeNodes(nodes []config.Node) (added, updated int) {
 			}
 		}
 	}
-	return added, updated
+	return added, updated, cloneConfig(s.cfg)
 }
 
 func contains(list []string, v string) bool {
@@ -431,10 +502,11 @@ func contains(list []string, v string) bool {
 	return false
 }
 
-// Delete removes a manually added node.
+// Delete removes a node and cleans up group references (dropping empty groups
+// so config.Validate never rejects the saved config).
 func (s *Supervisor) Delete(tag string) error {
 	s.mu.Lock()
-	out := s.cfg.Nodes[:0]
+	out := make([]config.Node, 0, len(s.cfg.Nodes))
 	found := false
 	for _, n := range s.cfg.Nodes {
 		if n.Tag == tag {
@@ -448,16 +520,25 @@ func (s *Supervisor) Delete(tag string) error {
 		return fmt.Errorf("node %q not found", tag)
 	}
 	s.cfg.Nodes = out
-	for gi := range s.cfg.Groups {
-		members := s.cfg.Groups[gi].Members[:0]
-		for _, m := range s.cfg.Groups[gi].Members {
+	keptGroups := make([]config.Group, 0, len(s.cfg.Groups))
+	for _, g := range s.cfg.Groups {
+		members := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
 			if m != tag {
 				members = append(members, m)
 			}
 		}
-		s.cfg.Groups[gi].Members = members
+		if len(members) == 0 {
+			continue
+		}
+		g.Members = members
+		if g.Selected == tag {
+			g.Selected = members[0]
+		}
+		keptGroups = append(keptGroups, g)
 	}
-	cfg := s.cfg
+	s.cfg.Groups = keptGroups
+	cfg := cloneConfig(s.cfg)
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return err
@@ -471,7 +552,7 @@ func (s *Supervisor) SetConfig(cfg config.Config) (state.Status, error) {
 		return s.Status(), err
 	}
 	s.mu.Lock()
-	s.cfg = cfg
+	s.cfg = cloneConfig(cfg)
 	running := s.eng != nil
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
@@ -483,23 +564,23 @@ func (s *Supervisor) SetConfig(cfg config.Config) (state.Status, error) {
 		}
 	}
 	if lvl := cfg.LogLevel; lvl != "" {
-		s.log.SetLevel(logLevel(lvl))
+		s.log.SetLevel(logx.ParseLevel(lvl))
 	}
 	return s.Status(), nil
 }
 
 // addSubscription registers a subscription and imports it immediately.
-func (s *Supervisor) addSubscription(p rpc.SubParams) (any, error) {
+func (s *Supervisor) addSubscription(ctx context.Context, p rpc.SubParams) (any, error) {
 	if p.URL == "" {
 		return nil, fmt.Errorf("subscription url is empty")
 	}
-	name := p.Name
+	name := strings.TrimSpace(p.Name)
 	if name == "" {
 		name = p.URL
 	}
 	s.mu.Lock()
 	for _, sub := range s.cfg.Subscriptions {
-		if sub.URL == p.URL {
+		if sub.URL == p.URL || sub.Name == name {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("subscription already exists")
 		}
@@ -509,31 +590,32 @@ func (s *Supervisor) addSubscription(p rpc.SubParams) (any, error) {
 		URL:      p.URL,
 		Interval: 86400,
 	})
-	cfg := s.cfg
+	cfg := cloneConfig(s.cfg)
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return nil, err
 	}
-	if _, err := s.updateSubscription(context.Background(), name); err != nil {
+	if _, err := s.updateSubscription(ctx, name); err != nil {
 		return nil, err
 	}
 	return s.Groups(), nil
 }
 
-// updateSubscription re-fetches a subscription and replaces its nodes.
+// updateSubscription re-fetches a subscription and replaces its nodes cleanly.
 func (s *Supervisor) updateSubscription(ctx context.Context, name string) ([]state.NodeStatus, error) {
 	s.mu.Lock()
-	var sub *config.Subscription
+	subURL := ""
 	for i := range s.cfg.Subscriptions {
 		if s.cfg.Subscriptions[i].Name == name {
-			sub = &s.cfg.Subscriptions[i]
+			subURL = s.cfg.Subscriptions[i].URL
+			break
 		}
 	}
 	s.mu.Unlock()
-	if sub == nil {
+	if subURL == "" {
 		return nil, fmt.Errorf("subscription %q not found", name)
 	}
-	nodes, err := s.fetchSubscription(sub.URL, name)
+	nodes, err := s.fetchSubscription(ctx, subURL, name)
 	if err != nil {
 		return nil, err
 	}
@@ -542,11 +624,20 @@ func (s *Supervisor) updateSubscription(ctx context.Context, name string) ([]sta
 	}
 
 	s.mu.Lock()
-	kept := s.cfg.Nodes[:0]
+	// Record old tags belonging to this subscription BEFORE removing them so
+	// group cleanup removes stale/ghost members accurately.
+	removedTags := make(map[string]bool)
+	kept := make([]config.Node, 0, len(s.cfg.Nodes)+len(nodes))
 	for _, n := range s.cfg.Nodes {
-		if n.Source != name {
-			kept = append(kept, n)
+		if n.Source == name {
+			removedTags[n.Tag] = true
+			continue
 		}
+		kept = append(kept, n)
+	}
+	newTags := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		newTags[n.Tag] = true
 	}
 	s.cfg.Nodes = append(kept, nodes...)
 	for i := range s.cfg.Subscriptions {
@@ -554,22 +645,38 @@ func (s *Supervisor) updateSubscription(ctx context.Context, name string) ([]sta
 			s.cfg.Subscriptions[i].Updated = time.Now().Unix()
 		}
 	}
-	// Rebuild group membership for the refreshed subscription.
-	for gi := range s.cfg.Groups {
-		members := make([]string, 0, len(s.cfg.Groups[gi].Members)+len(nodes))
-		for _, m := range s.cfg.Groups[gi].Members {
-			if nodeSource(s.cfg.Nodes, m) != name || contains(tagsOf(nodes), m) {
+	if len(s.cfg.Groups) == 0 && len(s.cfg.Nodes) > 0 {
+		allTags := make([]string, 0, len(s.cfg.Nodes))
+		for _, n := range s.cfg.Nodes {
+			allTags = append(allTags, n.Tag)
+		}
+		s.cfg.Groups = []config.Group{{
+			Tag:     "proxy",
+			Type:    "select",
+			Members: allTags,
+			URL:     "http://cp.cloudflare.com/generate_204",
+		}}
+	} else {
+		for gi := range s.cfg.Groups {
+			members := make([]string, 0, len(s.cfg.Groups[gi].Members)+len(nodes))
+			for _, m := range s.cfg.Groups[gi].Members {
+				if removedTags[m] && !newTags[m] {
+					continue
+				}
 				members = append(members, m)
 			}
-		}
-		for _, n := range nodes {
-			if !contains(members, n.Tag) {
-				members = append(members, n.Tag)
+			for _, n := range nodes {
+				if !contains(members, n.Tag) {
+					members = append(members, n.Tag)
+				}
+			}
+			s.cfg.Groups[gi].Members = members
+			if s.cfg.Groups[gi].Selected != "" && !contains(members, s.cfg.Groups[gi].Selected) && len(members) > 0 {
+				s.cfg.Groups[gi].Selected = members[0]
 			}
 		}
-		s.cfg.Groups[gi].Members = members
 	}
-	cfg := s.cfg
+	cfg := cloneConfig(s.cfg)
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return nil, err
@@ -581,26 +688,9 @@ func (s *Supervisor) updateSubscription(ctx context.Context, name string) ([]sta
 	return s.nodeStatuses(), nil
 }
 
-func tagsOf(nodes []config.Node) []string {
-	out := make([]string, len(nodes))
-	for i, n := range nodes {
-		out[i] = n.Tag
-	}
-	return out
-}
-
-func nodeSource(nodes []config.Node, tag string) string {
-	for _, n := range nodes {
-		if n.Tag == tag {
-			return n.Source
-		}
-	}
-	return ""
-}
-
 func (s *Supervisor) deleteSubscription(name string) error {
 	s.mu.Lock()
-	subs := s.cfg.Subscriptions[:0]
+	subs := make([]config.Subscription, 0, len(s.cfg.Subscriptions))
 	found := false
 	for _, sub := range s.cfg.Subscriptions {
 		if sub.Name == name {
@@ -614,23 +704,35 @@ func (s *Supervisor) deleteSubscription(name string) error {
 		return fmt.Errorf("subscription %q not found", name)
 	}
 	s.cfg.Subscriptions = subs
-	nodes := s.cfg.Nodes[:0]
+	removedTags := make(map[string]bool)
+	nodes := make([]config.Node, 0, len(s.cfg.Nodes))
 	for _, n := range s.cfg.Nodes {
-		if n.Source != name {
-			nodes = append(nodes, n)
+		if n.Source == name {
+			removedTags[n.Tag] = true
+			continue
 		}
+		nodes = append(nodes, n)
 	}
 	s.cfg.Nodes = nodes
-	for gi := range s.cfg.Groups {
-		members := s.cfg.Groups[gi].Members[:0]
-		for _, m := range s.cfg.Groups[gi].Members {
-			if nodeSource(s.cfg.Nodes, m) != name {
+	keptGroups := make([]config.Group, 0, len(s.cfg.Groups))
+	for _, g := range s.cfg.Groups {
+		members := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			if !removedTags[m] {
 				members = append(members, m)
 			}
 		}
-		s.cfg.Groups[gi].Members = members
+		if len(members) == 0 {
+			continue
+		}
+		g.Members = members
+		if removedTags[g.Selected] {
+			g.Selected = members[0]
+		}
+		keptGroups = append(keptGroups, g)
 	}
-	cfg := s.cfg
+	s.cfg.Groups = keptGroups
+	cfg := cloneConfig(s.cfg)
 	s.mu.Unlock()
 	if err := s.persist(cfg); err != nil {
 		return err
@@ -638,29 +740,54 @@ func (s *Supervisor) deleteSubscription(name string) error {
 	return s.reload()
 }
 
-// fetchSubscription downloads and parses one subscription URL.
-func (s *Supervisor) fetchSubscription(url, name string) ([]config.Node, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// fetchSubscription downloads and parses one subscription URL using a protected
+// direct dialer first, falling back to the active proxy outbound if direct
+// fetch fails (e.g. subscription hosted behind GFW).
+func (s *Supervisor) fetchSubscription(parent context.Context, url, name string) ([]config.Node, error) {
+	doFetch := func(dial func(ctx context.Context, network, addr string) (net.Conn, error)) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", version.UserAgent)
+		req.Header.Set("Accept", "*/*")
+		tr := &http.Transport{
+			Proxy:               nil,
+			DialContext:         dial,
+			TLSHandshakeTimeout: 10 * time.Second,
+		}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 25 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("http %d", resp.StatusCode)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	}
+
+	body, err := doFetch(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return transport.NewDialer().DialContext(ctx, network, addr)
+	})
+	if err != nil {
+		s.mu.Lock()
+		eng := s.eng
+		s.mu.Unlock()
+		if eng != nil {
+			if body2, err2 := doFetch(eng.DialDefault); err2 == nil {
+				body, err = body2, nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", version.UserAgent)
-	req.Header.Set("Accept", "*/*")
-	client := &http.Client{Timeout: 25 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
+
 	nodes, errs := share.ParseSubscription(body, name)
 	if len(nodes) == 0 {
 		if n2, _ := share.ParseClashYAML(body, name); len(n2) > 0 {
@@ -679,8 +806,5 @@ func (s *Supervisor) persist(cfg config.Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.cfg = cfg
-	s.mu.Unlock()
 	return config.Save(s.cfgPath, cfg)
 }

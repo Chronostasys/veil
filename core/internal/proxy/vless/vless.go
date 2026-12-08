@@ -131,6 +131,7 @@ func (c *Client) DialPacket(ctx context.Context, address string) (outbound.Packe
 		ip     netip.Addr
 		domain string
 		port   uint16
+		remote netip.AddrPort
 	)
 	if address != "" {
 		var err error
@@ -138,30 +139,45 @@ func (c *Client) DialPacket(ctx context.Context, address string) (outbound.Packe
 		if err != nil {
 			return nil, fmt.Errorf("vless udp %s via %s: %w", address, c.tag, err)
 		}
+		if ip.IsValid() {
+			remote = netip.AddrPortFrom(ip.Unmap(), port)
+		}
 	} else {
-		// VLESS carries a destination in the request header even for UDP; every
-		// datagram repeats it, so a placeholder is harmless.
 		ip = netip.AddrFrom4([4]byte{})
 	}
 	conn, err := c.open(ctx, ip, domain, port, commandUDP)
 	if err != nil {
 		return nil, fmt.Errorf("vless udp %s via %s: %w", address, c.tag, err)
 	}
-	return &packetConn{conn: conn}, nil
+	return &packetConn{conn: conn, remote: remote}, nil
 }
 
-// open runs the transport dial, sends the request header, reads the response
-// header and returns the stream (wrapped with the Vision framing when the flow
-// is configured).
+// open runs the transport dial, sends the request header, and returns the
+// stream. The 2-byte VLESS response header is always consumed lazily on first
+// Read because Xray/sing-box buffer it until the server sends its first
+// downlink bytes (waiting eagerly during Dial deadlocks client-speaks-first
+// protocols like TLS/HTTP).
 func (c *Client) open(ctx context.Context, ip netip.Addr, domain string, port uint16, command byte) (net.Conn, error) {
 	raw, err := c.dialer.Dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Interrupt the header exchange if the context is cancelled: a proxy that
-	// accepts TCP but never answers must not pin the caller.
-	stop := context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Now()) })
-	defer stop()
+	// Interrupt the header write if ctx is cancelled. Call stop() BEFORE
+	// clearing the deadline so a concurrently firing AfterFunc can never leave
+	// an expired deadline on the returned connection.
+	done := make(chan struct{})
+	var fired sync.Once
+	stop := context.AfterFunc(ctx, func() {
+		fired.Do(func() {
+			_ = raw.SetDeadline(time.Now())
+			close(done)
+		})
+	})
+	clearCancel := func() {
+		if !stop() {
+			<-done
+		}
+	}
 
 	header, err := requestHeader{
 		User:    c.uuid,
@@ -172,24 +188,26 @@ func (c *Client) open(ctx context.Context, ip netip.Addr, domain string, port ui
 		Port:    port,
 	}.encode()
 	if err != nil {
+		clearCancel()
 		raw.Close()
 		return nil, err
 	}
+	if _, err := raw.Write(header); err != nil {
+		clearCancel()
+		raw.Close()
+		return nil, fmt.Errorf("write request header: %w", err)
+	}
+	clearCancel()
+	if err := ctx.Err(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		raw.Close()
+		return nil, err
+	}
+
 	if c.flow == FlowVision {
-		// Vision needs a streaming start: Xray's inbound writes the response
-		// header into a buffered writer and only flushes it together with the
-		// first downlink data (bufferWriter.SetFlushNext()). Waiting for the
-		// header before sending anything deadlocks both sides. So: send the
-		// request header, return immediately, and consume the 2-byte response
-		// header lazily on the first Read.
-		if _, err := raw.Write(header); err != nil {
-			raw.Close()
-			return nil, fmt.Errorf("write request header: %w", err)
-		}
-		if err := raw.SetDeadline(time.Time{}); err != nil {
-			raw.Close()
-			return nil, err
-		}
 		st := newVisionState(c.uuid[:])
 		st.padding = true
 		w := newVisionWriter(raw, st)
@@ -198,20 +216,27 @@ func (c *Client) open(ctx context.Context, ip netip.Addr, domain string, port ui
 		vc.tlsIn, vc.tlsRaw = accessTLSBuffers(raw)
 		return vc, nil
 	}
+	return &lazyRespConn{Conn: raw}, nil
+}
 
-	if _, err := raw.Write(header); err != nil {
-		raw.Close()
-		return nil, fmt.Errorf("write request header: %w", err)
+// lazyRespConn strips the 2-byte VLESS response header on the first Read.
+type lazyRespConn struct {
+	net.Conn
+	rmu  sync.Mutex
+	done bool
+}
+
+func (l *lazyRespConn) Read(p []byte) (int, error) {
+	l.rmu.Lock()
+	if !l.done {
+		if _, err := readResponseHeader(l.Conn); err != nil {
+			l.rmu.Unlock()
+			return 0, err
+		}
+		l.done = true
 	}
-	if _, err := readResponseHeader(raw); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	if err := raw.SetDeadline(time.Time{}); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	return raw, nil
+	l.rmu.Unlock()
+	return l.Conn.Read(p)
 }
 
 // visionConn replaces Read/Write with the Vision framing while keeping the

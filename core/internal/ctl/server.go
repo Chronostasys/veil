@@ -34,6 +34,7 @@ type Server struct {
 	sockPath string
 	log      *logx.Logger
 
+	lnMu sync.Mutex
 	ln   net.Listener
 	seq  atomic.Uint64
 	done chan struct{}
@@ -48,12 +49,26 @@ type Server struct {
 	wg sync.WaitGroup
 }
 
-// hostConn is the platform channel.
+// hostConn is the platform channel. mu is the exact same mutex used by
+// serveConn's reply closure so writes to enc are strictly serialized.
 type hostConn struct {
 	conn net.Conn
 	enc  *bufio.Writer
-	mu   sync.Mutex // serialises writes
-	pend sync.Map   // id -> chan hostReply
+	mu   *sync.Mutex
+	pend sync.Map // id -> chan hostReply
+}
+
+func (h *hostConn) failAll(errMsg string) {
+	h.pend.Range(func(k, v any) bool {
+		h.pend.Delete(k)
+		if ch, ok := v.(chan hostReply); ok {
+			select {
+			case ch <- hostReply{ok: false, err: errMsg}:
+			default:
+			}
+		}
+		return true
+	})
 }
 
 type hostReply struct {
@@ -87,7 +102,9 @@ func (s *Server) ListenAndServe() error {
 		return err
 	}
 	_ = os.Chmod(s.sockPath, 0o600)
+	s.lnMu.Lock()
 	s.ln = ln
+	s.lnMu.Unlock()
 	s.log.Infof("control socket listening on %s", s.sockPath)
 
 	for {
@@ -132,7 +149,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
 	w := bufio.NewWriter(conn)
-	var writeMu sync.Mutex
+	writeMu := &sync.Mutex{}
 	reply := func(v any) {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -144,6 +161,9 @@ func (s *Server) serveConn(conn net.Conn) {
 		_, _ = w.Write(b)
 		_ = w.Flush()
 	}
+
+	var rpcWG sync.WaitGroup
+	defer rpcWG.Wait()
 
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -167,39 +187,57 @@ func (s *Server) serveConn(conn net.Conn) {
 
 		switch {
 		case probe.Role == "host":
-			hc := &hostConn{conn: conn, enc: w}
+			hc := &hostConn{conn: conn, enc: w, mu: writeMu}
 			s.hostMu.Lock()
 			old := s.host
 			s.host = hc
 			s.hostMu.Unlock()
-			if old != nil {
+			if old != nil && old.conn != conn {
+				old.failAll("host replaced")
 				_ = old.conn.Close()
 			}
 			s.log.Infof("host connected")
 			reply(map[string]any{"ok": true, "result": map[string]any{"role": "host"}})
 
 		case probe.Host && probe.Method != "":
-			// A request from the core is answered by the host; this branch only
-			// runs if the host itself sends requests (not used).
 			reply(map[string]any{"id": probe.ID, "ok": false, "error": "unexpected host request"})
 
 		case probe.Method == "" && probe.OK != nil:
-			s.deliverHostReply(probe.ID, probe.OK != nil && *probe.OK, probe.Result, probe.Error)
+			s.deliverHostReply(conn, probe.ID, *probe.OK, probe.Result, probe.Error)
 
 		default:
-			s.handleRPC(conn, probe.ID, probe.Method, probe.Params, reply)
+			// Dispatch each RPC concurrently so slow methods (sub_update,
+			// delay, import, start) never head-of-line block status polls.
+			id := probe.ID
+			method := probe.Method
+			params := append(json.RawMessage(nil), probe.Params...)
+			rpcWG.Add(1)
+			go func() {
+				defer rpcWG.Done()
+				s.handleRPC(id, method, params, reply)
+			}()
 		}
 	}
+
 	s.hostMu.Lock()
+	var dropped *hostConn
 	if s.host != nil && s.host.conn == conn {
+		dropped = s.host
 		s.host = nil
 		s.log.Warnf("host disconnected")
 	}
 	s.hostMu.Unlock()
+	if dropped != nil {
+		dropped.failAll("vpn host disconnected")
+	}
 }
 
-func (s *Server) handleRPC(conn net.Conn, id uint64, method string, params json.RawMessage, reply func(any)) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (s *Server) handleRPC(id uint64, method string, params json.RawMessage, reply func(any)) {
+	timeout := 30 * time.Second
+	if method == "sub_update" || method == "sub_add" || method == "import" {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	res, err := s.sup.Call(ctx, method, params)
 	if err != nil {
@@ -209,16 +247,15 @@ func (s *Server) handleRPC(conn net.Conn, id uint64, method string, params json.
 	reply(map[string]any{"id": id, "ok": true, "result": res})
 }
 
-func (s *Server) deliverHostReply(id uint64, ok bool, result map[string]any, errMsg string) {
+func (s *Server) deliverHostReply(conn net.Conn, id uint64, ok bool, result map[string]any, errMsg string) {
 	s.hostMu.Lock()
 	h := s.host
 	s.hostMu.Unlock()
-	if h == nil {
+	if h == nil || h.conn != conn {
 		return
 	}
-	if v, found := h.pend.Load(id); found {
+	if v, found := h.pend.LoadAndDelete(id); found {
 		ch := v.(chan hostReply)
-		h.pend.Delete(id)
 		select {
 		case ch <- hostReply{ok: ok, result: result, err: errMsg}:
 		default:
@@ -226,26 +263,10 @@ func (s *Server) deliverHostReply(id uint64, ok bool, result map[string]any, err
 	}
 }
 
-// BroadcastLog pushes one core log line to the host connection so the ArkTS
-// side can mirror it into hilog. Go's stderr is discarded on HarmonyOS and the
-// C hilog call proved unreliable, so this is the dependable channel.
-func (s *Server) BroadcastLog(line string) {
-	s.hostMu.Lock()
-	h := s.host
-	s.hostMu.Unlock()
-	if h == nil {
-		return
-	}
-	b, err := json.Marshal(map[string]any{"event": "log", "line": line})
-	if err != nil {
-		return
-	}
-	b = append(b, '\n')
-	h.mu.Lock()
-	_, _ = h.enc.Write(b)
-	_ = h.enc.Flush()
-	h.mu.Unlock()
-}
+// BroadcastLog is intentionally a no-op: pushing every log line over the host
+// channel contended with Protect(fd) on the same mutex/socket and starved the
+// ArkTS main thread. The UI fetches logs on demand via the "logs" RPC.
+func (s *Server) BroadcastLog(line string) {}
 
 // Request implements supervisor.Host.
 func (s *Server) Request(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
@@ -309,15 +330,20 @@ func (s *Server) Protect(fd uintptr) error {
 func (s *Server) Close() error {
 	s.once.Do(func() {
 		close(s.done)
-		if s.ln != nil {
-			_ = s.ln.Close()
+		s.lnMu.Lock()
+		ln := s.ln
+		s.lnMu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
 		}
 		s.hostMu.Lock()
-		if s.host != nil {
-			_ = s.host.conn.Close()
-			s.host = nil
-		}
+		h := s.host
+		s.host = nil
 		s.hostMu.Unlock()
+		if h != nil {
+			h.failAll("control server closed")
+			_ = h.conn.Close()
+		}
 		// Idle UI connections would otherwise keep Close (and therefore the VPN
 		// extension's onDestroy) waiting.
 		s.connMu.Lock()

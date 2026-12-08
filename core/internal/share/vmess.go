@@ -175,6 +175,7 @@ func parseVMessJSON(payload, frag string, q url.Values) (config.Node, error) {
 		Port:    port,
 		UUID:    strings.TrimSpace(m.ID),
 		AlterID: int(m.Aid),
+		Method:  strings.TrimSpace(m.Scy),
 	}
 	if err := validateUUID(n.UUID); err != nil {
 		return config.Node{}, err

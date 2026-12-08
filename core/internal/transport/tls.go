@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -165,11 +166,19 @@ func (d *tlsDialer) Dial(ctx context.Context) (net.Conn, error) {
 
 // handshake upgrades raw to TLS using a freshly built ClientHello template.
 func (d *tlsDialer) handshake(ctx context.Context, raw net.Conn) (*utls.UConn, error) {
-	spec, err := clientHelloSpec(d.id, d.alpn, d.cfg.ServerName)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	// Clone d.cfg per dial: utls mutates Config fields during ApplyPreset and
+	// HandshakeContext, so sharing one *utls.Config races under concurrent dials.
+	cfg := d.cfg.Clone()
+	spec, err := clientHelloSpec(d.id, d.alpn, cfg.ServerName)
 	if err != nil {
 		return nil, err
 	}
-	uconn := utls.UClient(raw, d.cfg, utls.HelloCustom)
+	uconn := utls.UClient(raw, cfg, utls.HelloCustom)
 	if err := uconn.ApplyPreset(spec); err != nil {
 		return nil, fmt.Errorf("transport: apply %s client hello: %w", d.fingerprintName(), err)
 	}

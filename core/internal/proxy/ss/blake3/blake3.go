@@ -100,7 +100,7 @@ func (o *output) rootWrite(out []byte) {
 	for counter := uint64(0); len(out) > 0; counter++ {
 		words := compress(o.inputCV, o.block, counter, o.blockLen, o.flags|flagRoot)
 		var buf [blockLen]byte
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 16; i++ {
 			binary.LittleEndian.PutUint32(buf[i*4:], words[i])
 		}
 		n := copy(out, buf[:])

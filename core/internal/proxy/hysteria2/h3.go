@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
@@ -188,25 +189,25 @@ func appendQPACKString(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
-// encodeFieldSection encodes headers using only the static table: exact matches
-// become indexed field lines, known names become name references and everything
-// else becomes a literal name.
+// encodeFieldSection encodes a RFC 9204 QPACK field section (2-byte Required
+// Insert Count=0 / Delta Base=0 prefix + static-table/literal field lines).
 func encodeFieldSection(fields []headerField) []byte {
-	var out []byte
+	out := []byte{0x00, 0x00} // Required Insert Count = 0, S=0, Delta Base = 0
 	for _, f := range fields {
-		if i := staticIndex(f.name, f.value); i >= 0 {
+		name := strings.ToLower(f.name)
+		if i := staticIndex(name, f.value); i >= 0 {
 			out = appendQPACKInt(out, uint64(i), 6, 0xC0) // 1 1 index(6+)
 			continue
 		}
-		if i := staticNameIndex(f.name); i >= 0 {
+		if i := staticNameIndex(name); i >= 0 {
 			// 0 1 N T nameIndex(4+), T=1 (static)
 			out = appendQPACKInt(out, uint64(i), 4, 0x50)
 			out = appendQPACKString(out, f.value)
 			continue
 		}
 		// 0 0 1 N H nameLen(3+) name value
-		out = appendQPACKInt(out, uint64(len(f.name)), 3, 0x20)
-		out = append(out, f.name...)
+		out = appendQPACKInt(out, uint64(len(name)), 3, 0x20)
+		out = append(out, name...)
 		out = appendQPACKString(out, f.value)
 	}
 	return out
@@ -261,10 +262,25 @@ func readQPACKString(b []byte) (string, int, error) {
 	return s, n + int(length), nil
 }
 
-// decodeFieldSection decodes a QPACK field section that uses the static table.
-// Dynamic-table references are rejected: we advertise a capacity of zero, so a
-// conforming server never emits them.
+// decodeFieldSection decodes a RFC 9204 QPACK field section (stripping the
+// 2-byte Encoded Field Section Prefix first). Dynamic-table references are
+// rejected: we advertise a capacity of zero, so a conforming server never
+// emits them.
 func decodeFieldSection(b []byte) ([]headerField, error) {
+	ric, n1, err := readQPACKInt(b, 8)
+	if err != nil {
+		return nil, fmt.Errorf("hysteria2: qpack prefix ric: %w", err)
+	}
+	if ric != 0 {
+		return nil, fmt.Errorf("hysteria2: dynamic qpack required insert count %d unsupported", ric)
+	}
+	b = b[n1:]
+	_, n2, err := readQPACKInt(b, 7)
+	if err != nil {
+		return nil, fmt.Errorf("hysteria2: qpack prefix delta base: %w", err)
+	}
+	b = b[n2:]
+
 	var out []headerField
 	for len(b) > 0 {
 		first := b[0]
@@ -368,6 +384,12 @@ func h3Request(ctx context.Context, conn *quic.Conn, authority, path string, hea
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+	})
+	defer stop()
+
 	fields := []headerField{
 		{":method", "POST"},
 		{":scheme", "https"},
@@ -440,10 +462,10 @@ func statusOf(fields []headerField) (int, error) {
 	return 0, errors.New("hysteria2: response has no :status")
 }
 
-// headerValue returns the first value of name, or "".
+// headerValue returns the first value of name (case-insensitive), or "".
 func headerValue(fields []headerField, name string) string {
 	for _, f := range fields {
-		if f.name == name {
+		if strings.EqualFold(f.name, name) {
 			return f.value
 		}
 	}

@@ -557,13 +557,17 @@ func TestQPackFieldSection(t *testing.T) {
 			t.Fatalf("field %d = %+v, want %+v", i, got[i], fields[i])
 		}
 	}
+	// RFC 9204 §4.5.1: 2-byte Encoded Field Section Prefix (RIC=0, DeltaBase=0).
+	if block[0] != 0x00 || block[1] != 0x00 {
+		t.Fatalf("expected QPACK prefix 0x00 0x00, got %#x %#x", block[0], block[1])
+	}
 	// ":method: POST" is static entry 20, so it is one indexed field line.
-	if block[0] != 0xD4 {
-		t.Fatalf("expected indexed field line 0xD4, got %#x", block[0])
+	if block[2] != 0xD4 {
+		t.Fatalf("expected indexed field line 0xD4, got %#x", block[2])
 	}
 	// ":authority" is static entry 0: name reference with a literal value.
-	if block[2] != 0x50 {
-		t.Fatalf("expected name reference 0x50, got %#x", block[2])
+	if block[4] != 0x50 {
+		t.Fatalf("expected name reference 0x50, got %#x", block[4])
 	}
 }
 
@@ -571,7 +575,7 @@ func TestHuffmanValueDecoding(t *testing.T) {
 	// ":status: 233" encoded as a literal with a Huffman-coded value. The bytes
 	// come from x/net/http2/hpack's encoder so the decoder is exercised against
 	// an independent implementation.
-	var buf []byte
+	buf := []byte{0x00, 0x00} // QPACK field section prefix
 	buf = appendQPACKInt(buf, 25, 4, 0x50) // :status (static 25 = ":status 200")
 	dst := hpack.AppendHuffmanString(nil, "233")
 	buf = appendQPACKInt(buf, uint64(len(dst)), 7, 0x80)

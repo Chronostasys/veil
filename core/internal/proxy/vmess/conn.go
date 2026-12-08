@@ -26,10 +26,16 @@ type responseReader struct {
 
 func (rr *responseReader) nextChunk() ([]byte, error) {
 	if !rr.started {
-		rr.started = true
 		if _, err := decodeResponseHeader(rr.r, rr.key, rr.iv, rr.wantHeader); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil, err
+			}
+			rr.started = true
 			rr.err = err
+			return nil, err
 		}
+		rr.started = true
 	}
 	if rr.err != nil {
 		return nil, rr.err

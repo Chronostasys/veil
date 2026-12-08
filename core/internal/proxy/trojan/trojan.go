@@ -20,6 +20,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"veil/internal/transport"
 )
 
 // Commands. Note that UDP is 0x03, not 0x02 (0x02 is unused in trojan).
@@ -137,7 +139,7 @@ func toAddrPort(host string, port uint16) (netip.AddrPort, error) {
 	if ip, err := netip.ParseAddr(trimBrackets(host)); err == nil {
 		return netip.AddrPortFrom(ip.Unmap(), port), nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
+	ips, err := transport.LookupNetIP(context.Background(), "ip", host)
 	if err != nil || len(ips) == 0 {
 		return netip.AddrPort{}, fmt.Errorf("trojan: unresolvable datagram source %q", host)
 	}

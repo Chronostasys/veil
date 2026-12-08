@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -96,10 +97,11 @@ type h2Stream struct {
 	wmu sync.Mutex
 
 	// send flow control
-	fmu              sync.Mutex
-	connSendWindow   int64
-	streamSendWindow int64
-	winSig           chan struct{}
+	fmu               sync.Mutex
+	connSendWindow    int64
+	streamSendWindow  int64
+	peerInitialWindow int64
+	winSig            chan struct{}
 
 	// receive side
 	dmu     sync.Mutex
@@ -109,12 +111,13 @@ type h2Stream struct {
 	dataSig chan struct{}
 	eofSeen bool
 
-	// response headers
-	hmu     sync.Mutex
-	headers http.Header
-	status  int
-	hdrSig  chan struct{}
-	hdrDone bool
+	// response headers (HPACK decoder is connection-scoped so trailers work)
+	hpackDec *hpack.Decoder
+	hmu      sync.Mutex
+	headers  http.Header
+	status   int
+	hdrSig   chan struct{}
+	hdrDone  bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -122,21 +125,31 @@ type h2Stream struct {
 }
 
 // dialH2Stream opens an HTTP/2 stream and sends the request headers. It returns
-// once the response headers have been received and validated.
-func dialH2Stream(conn net.Conn, method, authority, path string, extra http.Header) (*h2Stream, error) {
-	s := &h2Stream{
-		conn:             conn,
-		br:               bufio.NewReaderSize(conn, 16*1024),
-		streamID:         1,
-		connSendWindow:   h2DefaultWindow,
-		streamSendWindow: h2DefaultWindow,
-		winSig:           make(chan struct{}, 1),
-		dataSig:          make(chan struct{}, 1),
-		hdrSig:           make(chan struct{}, 1),
-		closedSig:        make(chan struct{}),
+// once the response headers have been received and validated, honoring ctx.
+func dialH2Stream(ctx context.Context, conn net.Conn, method, authority, path string, extra http.Header) (*h2Stream, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
 	}
+	s := &h2Stream{
+		conn:              conn,
+		br:                bufio.NewReaderSize(conn, 16*1024),
+		streamID:          1,
+		connSendWindow:    h2DefaultWindow,
+		streamSendWindow:  h2DefaultWindow,
+		peerInitialWindow: h2DefaultWindow,
+		winSig:            make(chan struct{}, 1),
+		dataSig:           make(chan struct{}, 1),
+		hdrSig:            make(chan struct{}, 1),
+		closedSig:         make(chan struct{}),
+	}
+	s.hpackDec = hpack.NewDecoder(4096, nil)
 	s.maxFrameSize.Store(h2DefaultFrameSize)
 
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
 	if _, err := io.WriteString(conn, h2Preface); err != nil {
 		return nil, fmt.Errorf("http2: preface: %w", err)
 	}
@@ -168,10 +181,18 @@ func dialH2Stream(conn net.Conn, method, authority, path string, extra http.Head
 	select {
 	case <-s.hdrSig:
 	case <-s.closedSig:
+	case <-ctx.Done():
+		s.Close()
+		return nil, ctx.Err()
 	}
+	_ = conn.SetDeadline(time.Time{})
+
 	s.hmu.Lock()
-	status, err := s.status, s.readErr
+	status := s.status
 	s.hmu.Unlock()
+	s.dmu.Lock()
+	err := s.readErr
+	s.dmu.Unlock()
 	if err != nil {
 		s.Close()
 		return nil, err
@@ -261,9 +282,14 @@ func (s *h2Stream) readLoop() {
 		}
 		switch f.typ {
 		case h2FrameData:
-			if len(f.payload) > 0 {
+			payload, ok := stripPadding(f)
+			if !ok {
+				s.fail(errors.New("http2: invalid padded DATA frame"))
+				return
+			}
+			if len(payload) > 0 {
 				s.dmu.Lock()
-				s.data = append(s.data, f.payload...)
+				s.data = append(s.data, payload...)
 				s.dmu.Unlock()
 				s.signal(s.dataSig)
 			}
@@ -296,11 +322,12 @@ func (s *h2Stream) readLoop() {
 		case h2FrameSettings:
 			if f.flags&h2FlagAck == 0 {
 				s.applySettings(f.payload)
-				_ = s.writeFrame(h2FrameSettings, h2FlagAck, 0, nil)
+				go func() { _ = s.writeFrame(h2FrameSettings, h2FlagAck, 0, nil) }()
 			}
 		case h2FramePing:
 			if f.flags&h2FlagAck == 0 {
-				_ = s.writeFrame(h2FramePing, h2FlagAck, 0, f.payload)
+				p := append([]byte(nil), f.payload...)
+				go func() { _ = s.writeFrame(h2FramePing, h2FlagAck, 0, p) }()
 			}
 		case h2FrameWindowUpdate:
 			if len(f.payload) >= 4 {
@@ -322,7 +349,13 @@ func (s *h2Stream) readLoop() {
 			s.fail(fmt.Errorf("http2: stream reset by peer (code %d)", code))
 			return
 		case h2FrameGoAway:
-			s.fail(io.EOF)
+			// Graceful drain: mark EOF so buffered DATA frames are still read
+			// cleanly before returning io.EOF.
+			s.dmu.Lock()
+			s.eofSeen = true
+			s.dmu.Unlock()
+			s.signal(s.dataSig)
+			s.signal(s.hdrSig)
 			return
 		case h2FramePushPromise:
 			// Server push is disabled in our SETTINGS; ignore defensively.
@@ -353,11 +386,13 @@ func stripPadding(f h2Frame) ([]byte, bool) {
 	return payload, true
 }
 
-// decodeHeaders runs HPACK decoding over a complete header block.
+// decodeHeaders runs HPACK decoding over a complete header block using the
+// connection-scoped HPACK decoder so dynamic-table references in gRPC trailers
+// decode properly.
 func (s *h2Stream) decodeHeaders(block []byte) {
 	headers := make(http.Header)
 	status := 0
-	dec := hpack.NewDecoder(4096, func(f hpack.HeaderField) {
+	s.hpackDec.SetEmitFunc(func(f hpack.HeaderField) {
 		if f.Name == ":status" {
 			status = atoi(f.Value)
 			return
@@ -367,12 +402,18 @@ func (s *h2Stream) decodeHeaders(block []byte) {
 		}
 		headers.Add(f.Name, f.Value)
 	})
-	if _, err := dec.Write(block); err != nil {
+	if _, err := s.hpackDec.Write(block); err != nil {
+		s.fail(fmt.Errorf("http2: decode headers: %w", err))
+		return
+	}
+	if err := s.hpackDec.Close(); err != nil {
 		s.fail(fmt.Errorf("http2: decode headers: %w", err))
 		return
 	}
 	s.hmu.Lock()
-	s.headers = headers
+	if s.headers == nil {
+		s.headers = headers
+	}
 	if s.status == 0 {
 		s.status = status
 	}
@@ -393,8 +434,9 @@ func (s *h2Stream) applySettings(payload []byte) {
 				s.maxFrameSize.Store(v)
 			}
 		case h2SettingInitialWindowSize:
-			delta := int64(int32(v)) - h2DefaultWindow
 			s.fmu.Lock()
+			delta := int64(int32(v)) - s.peerInitialWindow
+			s.peerInitialWindow = int64(int32(v))
 			s.streamSendWindow += delta
 			s.fmu.Unlock()
 			s.signal(s.winSig)
@@ -423,9 +465,6 @@ func (s *h2Stream) fail(err error) {
 	s.hmu.Lock()
 	if !s.hdrDone {
 		s.hdrDone = true
-		if s.readErr == nil {
-			s.readErr = err
-		}
 	}
 	s.hmu.Unlock()
 	s.signal(s.dataSig)
@@ -522,19 +561,25 @@ func (s *h2Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-// Close implements io.Closer. It resets the stream and closes the connection.
+// Close implements io.Closer. It wakes all waiters and closes the socket
+// promptly (never blocking behind a stalled writer).
 func (s *h2Stream) Close() error {
 	s.closeOnce.Do(func() {
-		var p [4]byte
-		binary.BigEndian.PutUint32(p[:], 0) // NO_ERROR
-		_ = s.writeFrame(h2FrameRSTStream, 0, s.streamID, p[:])
-		_ = s.writeFrame(h2FrameGoAway, 0, 0, nil)
 		close(s.closedSig)
 		s.dmu.Lock()
 		if s.readErr == nil {
 			s.readErr = io.ErrClosedPipe
 		}
 		s.dmu.Unlock()
+		_ = s.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if s.wmu.TryLock() {
+			var rst [4]byte
+			binary.BigEndian.PutUint32(rst[:], 0) // NO_ERROR
+			var goaway [8]byte                    // Last-Stream-ID=0, ErrorCode=NO_ERROR
+			s.wmu.Unlock()
+			_ = s.writeFrame(h2FrameRSTStream, 0, s.streamID, rst[:])
+			_ = s.writeFrame(h2FrameGoAway, 0, 0, goaway[:])
+		}
 		s.closeErr = s.conn.Close()
 	})
 	return s.closeErr

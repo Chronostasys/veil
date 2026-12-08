@@ -252,7 +252,11 @@ func (s *SOCKS5) handle(c net.Conn, br *bufio.Reader, handoff *bool) error {
 		}
 		_ = c.SetDeadline(time.Time{})
 		*handoff = true
-		if err := s.handler.HandleTCP(s.ctx, c, target, source); err != nil {
+		var handed net.Conn = c
+		if br.Buffered() > 0 {
+			handed = &bufferedConn{Conn: c, r: br}
+		}
+		if err := s.handler.HandleTCP(s.ctx, handed, target, source); err != nil {
 			s.log.Debugf("socks5 %s -> %s: %v", source, target, err)
 		}
 		return nil
@@ -460,6 +464,9 @@ type udpRelay struct {
 
 func (r *udpRelay) run(ctx context.Context) error {
 	buf := make([]byte, maxUDPDatagram)
+	sem := make(chan struct{}, 64)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		n, src, err := r.conn.ReadFromUDP(buf)
 		if err != nil {
@@ -470,8 +477,32 @@ func (r *udpRelay) run(ctx context.Context) error {
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
-		r.handlePacket(ctx, pkt, src)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		}
+		wg.Add(1)
+		go func(p []byte, s *net.UDPAddr) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			r.handlePacket(ctx, p, s)
+		}(pkt, src)
 	}
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func (r *udpRelay) clientAddr() *net.UDPAddr {

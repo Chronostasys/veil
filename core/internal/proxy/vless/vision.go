@@ -210,6 +210,13 @@ func (w *visionWriter) Write(p []byte) (int, error) {
 
 	total := 0
 	for len(p) > 0 {
+		// If an earlier chunk in this same Write ended padding (commandPaddingEnd),
+		// send all remaining bytes raw without wrapping them in a second frame!
+		if !w.st.padding {
+			n, err := w.conn.Write(p)
+			total += n
+			return total, err
+		}
 		chunk := p
 		if len(chunk) > visionMaxContent {
 			// Xray reshapes oversized buffers so every frame fits in a record.
@@ -268,41 +275,9 @@ func (w *visionWriter) filter(b []byte) {
 	}
 }
 
-// filterRead is the downlink half of XtlsFilterTls: it watches the ServerHello
-// to learn whether the inner connection is TLS 1.3 (what Vision exists for) and
-// ends padding early for everything else.
-func (w *visionWriter) filterRead(b []byte, st *visionState) {
-	// Disabled: this downlink filter is the only TLS-specific code in the read
-	// path, and it is what made "plain HTTP through the proxy works, every
-	// HTTPS request times out". Vision only needs the padding framing; the
-	// splice optimisation it enables is not worth corrupting TLS.
-	return
-	st.wmu.Lock()
-	defer st.wmu.Unlock()
-	if st.remainServerHello > 0 {
-		st.remainServerHello -= int32(len(b))
-		if st.remainServerHello <= 0 {
-			st.packets = 0
-		}
-		return
-	}
-	if len(b) < 6 || !bytes.Equal(b[:3], []byte{0x16, 0x03, 0x03}) {
-		return
-	}
-	if b[5] != tlsHandshakeTypeServerHello {
-		return
-	}
-	st.remainServerHello = int32(binary.BigEndian.Uint16(b[3:5])) + 5
-	st.isTLS12orAbove = true
-	st.isTLS = true
-	if len(b) >= 79 {
-		sessionIDLen := int32(b[43])
-		off := 43 + sessionIDLen + 1
-		if int(off)+2 <= len(b) {
-			st.cipherSuite = binary.BigEndian.Uint16(b[off : off+2])
-		}
-	}
-}
+// filterRead is intentionally a no-op: Vision only needs padding framing;
+// splicing TLS-in-TLS on the read path is disabled for compatibility.
+func (w *visionWriter) filterRead(b []byte, st *visionState) {}
 
 // isCompleteAppData reports whether b starts with one or more complete TLS
 // application-data records (mirrors Xray's IsCompleteRecord check for the
@@ -356,23 +331,28 @@ func (r *visionReader) Read(p []byte) (int, error) {
 		}
 		if len(head) < 16 {
 			if err != nil {
-				return 0, err
-			}
-			return 0, io.ErrNoProgress
-		}
-		if bytes.Equal(head[:16], st.uuid) {
-			_, _ = r.br.Discard(16)
-			st.readRemainCmd = 5
-			if vdbgOn() {
-				vdbg("read: uuid matched, frame header follows")
+				// Peer sent <16 bytes and closed (definitely not a 16-byte UUID
+				// padded frame): switch to raw so those bytes are delivered!
+				st.readRaw = true
+				st.readStarted = true
+			} else {
+				return 0, io.ErrNoProgress
 			}
 		} else {
-			st.readRaw = true
-			if vdbgOn() {
-				vdbg("read: no uuid prefix (% x ...), going raw", head[:6])
+			if bytes.Equal(head[:16], st.uuid) {
+				_, _ = r.br.Discard(16)
+				st.readRemainCmd = 5
+				if vdbgOn() {
+					vdbg("read: uuid matched, frame header follows")
+				}
+			} else {
+				st.readRaw = true
+				if vdbgOn() {
+					vdbg("read: no uuid prefix (% x ...), going raw", head[:6])
+				}
 			}
+			st.readStarted = true
 		}
-		st.readStarted = true
 	}
 
 	if st.readRaw {
@@ -432,6 +412,23 @@ func (r *visionReader) Read(p []byte) (int, error) {
 			st.readRaw = true
 			if vdbgOn() {
 				vdbg("read: end/direct command, switching raw after %d bytes", produced)
+			}
+			if produced == 0 {
+				// Empty end/direct frame: never return (0, nil) (violates
+				// io.Reader); read from the now-raw stream immediately.
+				if st.readDirect {
+					if r.br.Buffered() > 0 {
+						return r.br.Read(p)
+					}
+					if r.tlsIn != nil && r.tlsIn.Len() > 0 {
+						return r.tlsIn.Read(p)
+					}
+					if r.tlsRaw != nil && r.tlsRaw.Len() > 0 {
+						return r.tlsRaw.Read(p)
+					}
+					return r.raw.Read(p)
+				}
+				return r.br.Read(p)
 			}
 			break
 		}

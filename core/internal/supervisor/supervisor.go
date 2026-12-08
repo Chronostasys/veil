@@ -33,6 +33,7 @@ type Host interface {
 type Supervisor struct {
 	cfgPath string
 	log     *logx.Logger
+	bootAt  time.Time // monotonic anchor for heartbeat timestamps
 
 	opMu sync.Mutex // serialises lifecycle operations
 
@@ -50,11 +51,20 @@ type Supervisor struct {
 	cancel context.CancelFunc
 	loops  sync.WaitGroup
 
-	heartbeat  atomic.Int64 // unix nano
-	restarts   atomic.Int64
-	lastErrMu  sync.RWMutex
-	lastErr    string
-	failStreak atomic.Int64
+	// heartbeatMono stores monotonic nanoseconds since bootAt (immune to wall
+	// clock jumps / NTP syncs; 0 means not started yet).
+	heartbeatMono atomic.Int64
+	restarts      atomic.Int64
+	lastErrMu     sync.RWMutex
+	lastErr       string
+	failStreak    atomic.Int64
+
+	// Cached runtime metrics so 800ms UI polling does not trigger Go STW
+	// ReadMemStats or /proc/self/fd scans on every single status call.
+	metricsMu      sync.Mutex
+	metricsAt      time.Time
+	cachedHeapMB   float64
+	cachedOpenFDs  int
 
 	host      Host
 	protector func(fd uintptr) error
@@ -71,12 +81,14 @@ func New(cfgPath string, log *logx.Logger) (*Supervisor, error) {
 	if log == nil {
 		log = logx.New(logx.ParseLevel(cfg.LogLevel), 1024)
 	}
+	now := time.Now()
 	s := &Supervisor{
 		cfgPath: cfgPath,
 		log:     log,
+		bootAt:  now,
 		cfg:     cfg,
 		phase:   state.PhaseStopped,
-		since:   time.Now(),
+		since:   now,
 		tunFD:   -1,
 		reason:  "",
 	}
@@ -114,7 +126,10 @@ func (s *Supervisor) Config() config.Config {
 func (s *Supervisor) Start(ctx context.Context, tunFD int) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	return s.startLocked(ctx, tunFD)
+}
 
+func (s *Supervisor) startLocked(ctx context.Context, tunFD int) error {
 	s.mu.Lock()
 	if s.phase == state.PhaseRunning || s.phase == state.PhaseDegraded || s.phase == state.PhaseStarting {
 		s.mu.Unlock()
@@ -126,37 +141,39 @@ func (s *Supervisor) Start(ctx context.Context, tunFD int) error {
 	s.since = time.Now()
 	s.mu.Unlock()
 
-	// The RPC context is short-lived (a UI request); the engine lives until
-	// Stop. Detach it, or the tunnel would die when the RPC deadline expires —
-	// exactly the kind of silent background death this supervisor exists to
-	// prevent.
+	// Detach the RPC context so an RPC timeout never kills the tunnel.
 	life, lifeCancel := context.WithCancel(context.WithoutCancel(ctx))
+	startedOK := false
+	requestedHostTun := false
 	defer func() {
-		if s.eng == nil {
+		if !startedOK {
 			lifeCancel()
+			if requestedHostTun {
+				s.teardownHostTun(context.Background())
+			}
 		}
 	}()
 
 	if tunFD < 3 {
-		// 0 (the Go zero value callers pass) and 1/2 are stdio, not a tun fd.
-		// Treating 0 as valid skips the tun_up handshake entirely and starts the
-		// engine on stdin — the "tun up (fd 0)" failure that killed the host.
+		// 0/1/2 are stdio, not a tun fd.
 		tunFD = s.requestTun(life)
+		if tunFD >= 3 {
+			requestedHostTun = true
+		}
 	}
 
 	eng, err := engine.New(cfg, s.log)
 	if err != nil {
-		lifeCancel()
 		s.fail("engine configuration: " + err.Error())
 		return err
 	}
 
 	if err := eng.Start(life, tunFD); err != nil {
-		lifeCancel()
 		s.fail("engine start: " + err.Error())
 		return err
 	}
 
+	startedOK = true
 	s.mu.Lock()
 	s.eng = eng
 	s.tunFD = tunFD
@@ -168,7 +185,7 @@ func (s *Supervisor) Start(ctx context.Context, tunFD int) error {
 
 	switch {
 	case tunFD < 0 && cfg.Tun.AutoRoute:
-		s.degrade("tun unavailable: mixed proxy only")
+		s.degrade("tun unavailable: " + s.tunReason())
 	case func() bool { ok, total := eng.OutboundCount(); return total > 0 && ok == 0 }():
 		s.degrade("no outbound could be built: " + eng.LastError())
 	default:
@@ -220,13 +237,10 @@ func (s *Supervisor) stopLocked(ctx context.Context, tearTun bool) error {
 	s.eng = nil
 	s.tunFD = -1
 	s.mu.Unlock()
+	s.heartbeatMono.Store(0)
 
-	if tearTun && s.host != nil {
-		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-		if _, err := s.host.Request(hctx, "tun_down", nil); err != nil {
-			s.log.Debugf("host tun_down: %v", err)
-		}
-		hcancel()
+	if tearTun {
+		s.teardownHostTun(ctx)
 	}
 
 	s.setPhase(state.PhaseStopped, "")
@@ -234,25 +248,36 @@ func (s *Supervisor) stopLocked(ctx context.Context, tearTun bool) error {
 	return nil
 }
 
-// Restart replaces the engine with a freshly built one.
+func (s *Supervisor) teardownHostTun(ctx context.Context) {
+	s.mu.Lock()
+	h := s.host
+	s.mu.Unlock()
+	if h == nil {
+		return
+	}
+	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+	if _, err := h.Request(hctx, "tun_down", nil); err != nil {
+		s.log.Debugf("host tun_down: %v", err)
+	}
+	hcancel()
+}
+
+// Restart replaces the engine with a freshly built one (never deadlocking on
+// opMu and requesting a fresh tun fd from the host).
 func (s *Supervisor) Restart(ctx context.Context) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	// Reuse the tun fd: the host keeps the device alive across engine restarts
-	// so the VPN does not flap (and protect state stays valid).
-	s.mu.Lock()
-	fd := s.tunFD
-	s.mu.Unlock()
-	if err := s.stopLocked(ctx, false); err != nil {
+	if err := s.stopLocked(ctx, true); err != nil {
 		return err
 	}
-	return s.Start(ctx, fd)
+	return s.startLocked(ctx, -1)
 }
 
 // requestTun asks the host for a tun device.
 func (s *Supervisor) requestTun(ctx context.Context) int {
 	s.mu.Lock()
 	h := s.host
+	tunCfg := s.cfg.Tun
 	s.mu.Unlock()
 	if h == nil {
 		// Desktop/dev mode: there is no VPN extension to ask.
@@ -260,12 +285,23 @@ func (s *Supervisor) requestTun(ctx context.Context) int {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	res, err := h.Request(cctx, "tun_up", map[string]any{
-		"mtu":  s.cfg.Tun.MTU,
-		"ipv4": s.cfg.Tun.IPv4,
-		"ipv6": s.cfg.Tun.IPv6,
-		"dns":  s.cfg.Tun.DNS,
-	})
+	params := map[string]any{
+		"mtu":        tunCfg.MTU,
+		"ipv4":       tunCfg.IPv4,
+		"ipv6":       tunCfg.IPv6,
+		"dns":        tunCfg.DNS,
+		"bypass_lan": tunCfg.BypassLAN,
+	}
+	if len(tunCfg.Routes) > 0 {
+		params["routes"] = tunCfg.Routes
+	}
+	if len(tunCfg.BypassApps) > 0 {
+		params["bypass_apps"] = tunCfg.BypassApps
+	}
+	if len(tunCfg.AllowApps) > 0 {
+		params["allow_apps"] = tunCfg.AllowApps
+	}
+	res, err := h.Request(cctx, "tun_up", params)
 	if err != nil {
 		s.log.Warnf("tun_up failed: %v", err)
 		s.mu.Lock()
@@ -284,8 +320,6 @@ func (s *Supervisor) requestTun(ctx context.Context) int {
 		fd = int(n)
 	}
 	if fd < 3 {
-		// 0/1/2 are stdio: a tun fd must be a real descriptor or the engine
-		// would end up polling stdin and the data path dies silently.
 		s.log.Errorf("tun_up returned no usable fd (%v)", res)
 		return -1
 	}
@@ -306,13 +340,8 @@ func (s *Supervisor) tunReason() string {
 	return s.tunErr
 }
 
-// tryAttachTun retries the host hand-shake after a degraded start.
-//
-// This is the common cold-start race: the UI enables the VPN before the VPN
-// extension has connected its host channel, so the first tun_up fails. Instead
-// of leaving the user with "tun unavailable" until they toggle again, the
-// watchdog keeps trying while the engine is otherwise healthy.
-func (s *Supervisor) tryAttachTun() {
+// tryAttachTun retries the host handshake after a degraded start.
+func (s *Supervisor) tryAttachTun(parent context.Context) {
 	s.mu.Lock()
 	eng := s.eng
 	host := s.host
@@ -320,7 +349,7 @@ func (s *Supervisor) tryAttachTun() {
 	if eng == nil || host == nil || eng.TunUp() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	fd := s.requestTun(ctx)
 	if fd < 0 {
@@ -328,6 +357,7 @@ func (s *Supervisor) tryAttachTun() {
 	}
 	if err := eng.AttachTun(fd, s.Config().Tun.MTU); err != nil {
 		s.log.Warnf("attach tun: %v", err)
+		s.teardownHostTun(parent)
 		s.mu.Lock()
 		s.tunErr = err.Error()
 		s.mu.Unlock()
@@ -350,12 +380,10 @@ func (s *Supervisor) startLoops(parent context.Context) {
 	s.ctx, s.cancel = ctx, cancel
 	s.mu.Unlock()
 
-	s.heartbeat.Store(time.Now().UnixNano())
+	s.bumpHeartbeat()
 	s.loops.Add(2)
 	go func() {
 		defer s.loops.Done()
-		// 5s cadence: still notices a wedged scheduler within ~15s, but the
-		// idle engine wakes up 5x less often than the old 1s ticker (battery).
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
 		for {
@@ -363,7 +391,7 @@ func (s *Supervisor) startLoops(parent context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				s.heartbeat.Store(time.Now().UnixNano())
+				s.bumpHeartbeat()
 			}
 		}
 	}()
@@ -371,6 +399,26 @@ func (s *Supervisor) startLoops(parent context.Context) {
 		defer s.loops.Done()
 		s.watchdog(ctx)
 	}()
+}
+
+func (s *Supervisor) bumpHeartbeat() {
+	ns := time.Since(s.bootAt).Nanoseconds()
+	if ns <= 0 {
+		ns = 1
+	}
+	s.heartbeatMono.Store(ns)
+}
+
+func (s *Supervisor) heartbeatAge() time.Duration {
+	last := s.heartbeatMono.Load()
+	if last <= 0 {
+		return -1
+	}
+	now := time.Since(s.bootAt).Nanoseconds()
+	if now < last {
+		return 0
+	}
+	return time.Duration(now - last)
 }
 
 // watchdog notices stalls and dead engines. It is the only place that restarts
@@ -392,7 +440,7 @@ func (s *Supervisor) watchdog(ctx context.Context) {
 		eng := s.eng
 		phase := s.phase
 		s.mu.Unlock()
-		if ticks%12 == 0 { // every 60s one heartbeat line, plus on any real change
+		if ticks%12 == 0 {
 			st := s.Status()
 			line := fmt.Sprintf("phase=%s conns=%d total=%d up=%d down=%d tun=%v dns=%v err=%q",
 				st.Phase, st.Traffic.Active, st.Traffic.TotalConn, st.Traffic.Up, st.Traffic.Down,
@@ -411,27 +459,21 @@ func (s *Supervisor) watchdog(ctx context.Context) {
 			s.setErr("engine reported not running")
 			ok = false
 		}
-		// Probing opens a real connection to our own listener; do it every 30s
-		// instead of every tick so the probe itself stays invisible in stats.
 		if ticks%6 == 0 {
 			if err := eng.ProbeInbound(); err != nil {
 				s.setErr("inbound probe: " + err.Error())
 				ok = false
 			}
 		}
-		// The tun can disappear when the system tears the VPN down; that is a
-		// degraded data path, not a reason to restart the engine.
 		if s.Config().Tun.AutoRoute && !eng.TunUp() {
 			if phase == state.PhaseRunning {
 				s.degrade("tun detached")
 			}
-			s.tryAttachTun()
+			s.tryAttachTun(ctx)
 			continue
 		}
-		// A stalled heartbeat means the scheduler or a lock is wedged; that is
-		// itself a failure, even if the engine object claims to be running.
-		age := time.Since(time.Unix(0, s.heartbeat.Load()))
-		if age > 20*time.Second {
+		// Monotonic heartbeat check: immune to wall-clock jumps.
+		if age := s.heartbeatAge(); age > 30*time.Second {
 			s.setErr(fmt.Sprintf("heartbeat stalled for %s", age.Round(time.Second)))
 			ok = false
 		}
@@ -455,9 +497,6 @@ func (s *Supervisor) watchdog(ctx context.Context) {
 }
 
 func (s *Supervisor) restartFromWatchdog() error {
-	// Never block the watchdog behind a user-initiated start/stop: if another
-	// lifecycle operation holds the lock, that operation is already fixing the
-	// state and the next tick can re-evaluate.
 	if !s.opMu.TryLock() {
 		return nil
 	}
@@ -478,16 +517,16 @@ func (s *Supervisor) restartFromWatchdog() error {
 	s.restartTimes = append(s.restartTimes, now)
 	s.restarts.Add(1)
 
+	s.mu.Lock()
 	ctx := s.ctx
+	eng := s.eng
+	s.mu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.mu.Lock()
-	fd := s.tunFD
-	eng := s.eng
-	s.mu.Unlock()
 
-	// Detach the old engine and build a new one.
+	// Tear down the old engine and its host-side tun so both sides agree on
+	// the new fd.
 	if eng != nil {
 		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = eng.DetachTun()
@@ -496,38 +535,41 @@ func (s *Supervisor) restartFromWatchdog() error {
 		}
 		cancel()
 	}
-	// DetachTun closed the old fd. Reusing it here would leave the new engine
-	// reporting "tun up" while the descriptor is dead and the host still holds
-	// a stale VpnConnection — every protect() and every packet then fails.
-	// Destroy the host-side tun and ask for a fresh one so both sides agree.
-	if s.host != nil {
-		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-		if _, herr := s.host.Request(hctx, "tun_down", nil); herr != nil {
-			s.log.Debugf("host tun_down: %v", herr)
-		}
-		hcancel()
-	}
+	s.teardownHostTun(ctx)
 	s.mu.Lock()
 	s.tunFD = -1
 	s.mu.Unlock()
-	fd = s.requestTun(ctx)
-	if fd < 0 {
-		s.fail("tun reattach after restart failed: " + s.tunErr)
-		return errors.New("tun reattach failed")
-	}
-	newEng, err := engine.New(s.Config(), s.log)
+
+	cfg := s.Config()
+	fd := s.requestTun(ctx)
+
+	newEng, err := engine.New(cfg, s.log)
 	if err != nil {
+		if fd >= 3 {
+			s.teardownHostTun(ctx)
+		}
 		s.fail("engine rebuild: " + err.Error())
 		return err
 	}
 	if err := newEng.Start(ctx, fd); err != nil {
+		if fd >= 3 {
+			s.teardownHostTun(ctx)
+		}
 		s.fail("engine restart: " + err.Error())
 		return err
 	}
 	s.mu.Lock()
 	s.eng = newEng
+	s.tunFD = fd
 	s.mu.Unlock()
-	s.log.Infof("engine restarted (attempt %d)", s.restarts.Load())
+	s.bumpHeartbeat()
+	s.log.Infof("engine restarted (attempt %d, tun fd %d)", s.restarts.Load(), fd)
+	if fd < 0 && cfg.Tun.AutoRoute {
+		// Stay in PhaseDegraded instead of permanent PhaseFailed so watchdog
+		// keeps calling tryAttachTun once the host reconnects.
+		s.degrade("tun reattach pending: " + s.tunReason())
+		return nil
+	}
 	s.setPhase(state.PhaseRunning, "")
 	return nil
 }
@@ -544,6 +586,20 @@ func (s *Supervisor) reload() error {
 	return eng.Reload(cfg)
 }
 
+func (s *Supervisor) sampleRuntimeMetrics() (heapMB float64, openFDs int) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if time.Since(s.metricsAt) < 5*time.Second && !s.metricsAt.IsZero() {
+		return s.cachedHeapMB, s.cachedOpenFDs
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	s.cachedHeapMB = float64(ms.HeapAlloc) / (1 << 20)
+	s.cachedOpenFDs = countFDs()
+	s.metricsAt = time.Now()
+	return s.cachedHeapMB, s.cachedOpenFDs
+}
+
 // Status renders the complete, truthful state for the UI.
 func (s *Supervisor) Status() state.Status {
 	s.mu.Lock()
@@ -553,14 +609,16 @@ func (s *Supervisor) Status() state.Status {
 	started := s.startedAt
 	eng := s.eng
 	tunFD := s.tunFD
-	// The configured mode is the truthful value when no engine is running; the
-	// engine's copy is only used below when it exists.
 	cfgMode := s.cfg.Mode
 	s.mu.Unlock()
 
+	heapMB, openFDs := s.sampleRuntimeMetrics()
+	hbAgeMS := int64(-1)
+	if age := s.heartbeatAge(); age >= 0 {
+		hbAgeMS = age.Milliseconds()
+	}
+
 	st := state.Status{
-		// Never let a nil slice reach the UI as JSON null: ArkTS iterating
-		// `null` throws a TypeError and takes the whole app down.
 		Inbounds:  []state.InboundStatus{},
 		Groups:    []state.GroupStatus{},
 		Phase:     phase,
@@ -568,27 +626,29 @@ func (s *Supervisor) Status() state.Status {
 		SinceUnix: since.Unix(),
 		Version:   version.Version,
 		Health: state.Health{
-			HeartbeatAgoMS: heartbeatAgeMS(s.heartbeat.Load()),
+			HeartbeatAgoMS: hbAgeMS,
 			Goroutines:     runtime.NumGoroutine(),
-			OpenFDs:        countFDs(),
+			OpenFDs:        openFDs,
+			HeapMB:         heapMB,
 			Restarts:       int(s.restarts.Load()),
 			LastError:      s.LastError(),
 			StartedUnix:    unixOrZero(started),
 		},
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	st.Health.HeapMB = float64(ms.HeapAlloc) / (1 << 20)
 
 	if eng != nil {
 		es := eng.Status()
 		st.Mode = es.Mode
 		st.Traffic = es.Traffic
-		st.Inbounds = es.Inbounds
+		if es.Inbounds != nil {
+			st.Inbounds = es.Inbounds
+		}
 		st.DNS = es.DNS
 		st.Tun = es.Tun
 		st.UptimeSec = es.UptimeSec
-		st.Groups = eng.Groups()
+		if g := eng.Groups(); g != nil {
+			st.Groups = g
+		}
 	} else {
 		st.Tun = state.TunStatus{FD: tunFD}
 		st.Mode = cfgMode
@@ -608,15 +668,6 @@ func (s *Supervisor) setErr(msg string) {
 	s.lastErrMu.Lock()
 	s.lastErr = msg
 	s.lastErrMu.Unlock()
-}
-
-// heartbeatAgeMS reports how long ago the watchdog last ticked. A zero
-// timestamp (engine never started) is reported as -1 instead of a 1970 delta.
-func heartbeatAgeMS(ns int64) int64 {
-	if ns <= 0 {
-		return -1
-	}
-	return time.Since(time.Unix(0, ns)).Milliseconds()
 }
 
 func unixOrZero(t time.Time) int64 {

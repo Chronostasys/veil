@@ -140,12 +140,16 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 
+	if dl, ok := ctx.Deadline(); ok {
+		_ = raw.SetWriteDeadline(dl)
+	}
 	if c.method.Is2022 {
 		sess, err := newSIP022ClientSession(raw, c.method, c.key, addrHeader)
 		if err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("ss %s: 2022 handshake: %w", c.tag, err)
 		}
+		_ = raw.SetWriteDeadline(time.Time{})
 		return &tunnelConn{Conn: raw, r: sess, w: sess}, nil
 	}
 
@@ -156,6 +160,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		_ = raw.Close()
 		return nil, fmt.Errorf("ss %s: write request: %w", c.tag, err)
 	}
+	_ = raw.SetWriteDeadline(time.Time{})
 	return &tunnelConn{Conn: raw, r: newLegacyReader(raw, c.key, c.method), w: w}, nil
 }
 
@@ -205,8 +210,7 @@ func (c *Client) DialPacket(ctx context.Context, address string) (outbound.Packe
 		ctx, cancel = context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "udp", c.serverAddr)
+	conn, err := transport.NewDialer().DialContext(ctx, "udp", c.serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("ss %s: dial udp %s: %w", c.tag, c.serverAddr, err)
 	}
