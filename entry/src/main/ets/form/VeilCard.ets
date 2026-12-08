@@ -45,7 +45,7 @@ struct VeilCard {
         postCardAction(this, {
           action: 'router',
           abilityName: 'EntryAbility',
-          params: {}
+          params: { source: 'card' }
         });
       })
 

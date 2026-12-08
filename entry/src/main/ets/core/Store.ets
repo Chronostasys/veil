@@ -175,7 +175,8 @@ export class Store {
       // Drop cross-process in-memory cache so newly added card formIds from
       // the :form process are always observed.
       try {
-        await preferences.removePreferencesFromCache(ctx, 'veil_cards');
+        const prefOpts: preferences.Options = { name: 'veil_cards' };
+        await preferences.removePreferencesFromCache(ctx, prefOpts);
       } catch (_e) {
       }
       const store = await preferences.getPreferences(ctx, 'veil_cards');

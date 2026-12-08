@@ -273,11 +273,10 @@ function buildVpnConfig(mtu: number, ipv4: string, dns: string, params: TunUpPar
     mtu: mtu,
     isIPv6Accepted: false
   };
-  if (params.bypass_apps !== undefined && params.bypass_apps.length > 0) {
-    config.blockedApplications = params.bypass_apps;
-  }
   if (params.allow_apps !== undefined && params.allow_apps.length > 0) {
-    config.acceptedApplications = params.allow_apps;
+    config.trustedApplications = params.allow_apps;
+  } else if (params.bypass_apps !== undefined && params.bypass_apps.length > 0) {
+    config.blockedApplications = params.bypass_apps;
   }
   return config;
 }

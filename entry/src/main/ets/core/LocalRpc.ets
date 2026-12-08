@@ -213,7 +213,8 @@ export class LocalRpc {
     try {
       // Streaming UTF-8 decode prevents split multi-byte Chinese characters
       // across socket chunks from becoming replacement glyphs (U+FFFD).
-      text = this.decoder.decodeToString(new Uint8Array(info.message), { stream: true });
+      const decodeOpts: util.DecodeToStringOptions = { stream: true };
+      text = this.decoder.decodeToString(new Uint8Array(info.message), decodeOpts);
     } catch (err) {
       return;
     }
